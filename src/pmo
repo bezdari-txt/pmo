@@ -6,7 +6,7 @@
 set -uo pipefail
 umask 022   # a stricter umask would leak into / and /usr through the merge
 
-PMO_VERSION=0.10.0
+PMO_VERSION=0.11.0
 
 # ---------- settings (override with environment variables) ----------
 PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
@@ -1114,20 +1114,119 @@ cmd_new() {
   if [[ $out == "$PMO_RECIPES"/* ]]; then msg "look it over, then: pmo install $name"; else msg "to install, as root: mkdir -p $PMO_RECIPES/local; cp $name.pmo $PMO_RECIPES/local/"; fi
 }
 
-# upstream version check: a recipe may define latest()
+# ---------- is there something newer? ----------
+# where to look is worked out from url=. what a recipe can add:
+#   watch=<link>   look there instead: a git repository or a page with a list of files
+#   hold=7         only versions 7, 7.* are interesting
+#   latest()       prints the newest version itself
+web() { curl -fsSL -m 25 --retry 1 "$1" 2>/dev/null; }
+# reads candidates, prints the highest one that looks like the current version: no rc, beta and so on
+highest() {   # <current version> <hold>
+  local re
+  if [[ $1 =~ ^[0-9]+(\.[0-9]+)*$ ]]; then re='[0-9]+(\.[0-9]+)*'
+  else re=$(sed -E 's/[.+]/\\&/g; s/[0-9]+/[0-9]+/g' <<< "$1"); fi
+  # shadow has a tag 20001016 among 4.x: a date is not a version
+  local big='^[0-9]{5,}'; [[ $1 =~ $big ]] && big='^$'
+  { grep -xE "$re" | grep -vE "$big" | if [[ -n $2 ]]; then grep -E "^${2//./\\.}(\$|[.])"; else cat; fi; } | sort -Vu | tail -1
+}
+re_quote() { sed 's/[][\.*^$+?(){}|/]/\\&/g' <<< "$1"; }
+git_versions() {   # <repository> <tag of the current version or empty> <version>
+  local tags pre="" suf="" v=$3 u
+  tags=$(GIT_TERMINAL_PROMPT=0 timeout 40 git ls-remote --tags --refs "$1" 2>/dev/null | sed 's|.*refs/tags/||')
+  [[ -n $tags ]] || return 1
+  u=${v//./_}
+  if [[ $2 == *"$v"* ]]; then pre=${2%%"$v"*} suf=${2#*"$v"}; sed -nE "s/^$(re_quote "$pre")(.*)$(re_quote "$suf")\$/\1/p" <<< "$tags"
+  elif [[ $2 == *"$u"* ]]; then pre=${2%%"$u"*} suf=${2#*"$u"}; sed -nE "s/^$(re_quote "$pre")([0-9_]+)$(re_quote "$suf")\$/\1/p" <<< "$tags" | tr _ .
+  else   # unknown style of tags: a bare number is probably something else
+    sed -E 's/^[^0-9]*[-_v]?([0-9])/\1/' <<< "$tags" | if [[ $v == *.* ]]; then grep -F .; else cat; fi
+  fi
+}
+file_versions() {   # <text> <file name of the current version> <version>
+  [[ $2 == *"$3"* ]] || return 1
+  local pre=${2%%"$3"*} suf=${2#*"$3"}
+  # the archive may change its compression
+  suf=$(sed -E 's/\.(tar\.)?(gz|xz|bz2|zst|lz|tgz)$//' <<< "$suf")
+  grep -oE "(^|[^A-Za-z0-9_.+-])$(re_quote "$pre")[0-9][A-Za-z0-9.+_-]*$(re_quote "$suf")\.(tar\.|t?gz|txz|zip)" <<< "$1" \
+    | sed -E "s/^[^A-Za-z0-9]?$(re_quote "$pre")//; s/$(re_quote "$suf")\.(tar\.|t?gz|txz|zip)\$//; s/$(re_quote "$suf")\.tar\$//"
+}
+upstream() {   # <pkg>: prints the newest version, fails when it can't find out
+  local p=$1 ver url watch hold f page new dir rest part base sub maj
+  ver=$(recipe_var "$p" version); hold=$(recipe_var "$p" hold); watch=$(recipe_var "$p" watch)
+  if recipe_has "$p" latest; then
+    new=$(bash -c 'deps=(); source "$1"; latest' pmo-latest "$(recipe_file "$p")" 2>/dev/null); [[ -n $new ]] && echo "$new"; return
+  fi
+  url=${watch:-$(recipe_var "$p" url)}; f=${url##*/}
+  case $url in
+    file://*) return 2 ;;
+    https://github.com/*/*|https://gitlab.*/*/*|https://codeberg.org/*/*)
+      if [[ $url == *gitlab*/-/* ]]; then base=${url%%/-/*}; rest=${url#*/-/}
+      else base=$(cut -d/ -f1-5 <<< "$url"); rest=${url#"$base"}; rest=${rest#/}; fi
+      # the part of the link that is the tag
+      part=""; IFS=/ read -ra sub <<< "$rest"
+      for dir in "${sub[@]}"; do
+        dir=${dir%.tar.*}; if [[ $dir == *"$ver"* || $dir == *"${ver//./_}"* ]]; then part=$dir; break; fi
+      done
+      git_versions "${base%.git}.git" "$part" "$ver" | highest "$ver" "$hold" ;;
+    https://files.pythonhosted.org/*|https://pypi.org/*)
+      base=${f%%-"$ver"*}
+      web "https://pypi.org/pypi/$base/json" | grep -oE '"version": ?"[^"]+"' | head -1 | cut -d'"' -f4 | highest "$ver" "$hold" ;;
+    *sourceforge.net/*)
+      base=${url#*sourceforge.net/}; base=${base#projects/}; base=${base#project/}; base=${base%%/*}
+      page=$(web "https://sourceforge.net/projects/$base/rss?limit=200") || return 1
+      file_versions "$page" "$f" "$ver" | highest "$ver" "$hold" ;;
+    http*)
+      url=${url/ftpmirror.gnu.org\//ftp.gnu.org\/gnu\/}; url=${url/ftp.gnu.org\/gnu\/gnu\//ftp.gnu.org\/gnu\/}
+      dir=${url%/*}/; maj=${ver%%.*}
+      # a directory named after the version: .../glib/2.90/, .../gcc-16.2.0/, .../v9/
+      base=""; rest=${dir#*://*/}; sub=()
+      IFS=/ read -ra sub <<< "$rest"
+      base=${dir%"$rest"}
+      for part in "${sub[@]}"; do
+        for new in "$ver" "${ver%.*}" "$maj"; do
+          if [[ $part =~ ^([A-Za-z][A-Za-z0-9+]*-|v)?$(re_quote "$new")(\.x)?$ ]]; then
+            page=$(web "$base") || return 1
+            local pre=${part%%"$new"*} suf=${part#*"$new"} top
+            top=$(grep -oE "[\"/>]$(re_quote "$pre")[0-9]+(\.[0-9]+)*$(re_quote "$suf")/" <<< "$page" | sed -E "s/^.$(re_quote "$pre")//; s/$(re_quote "$suf")\/\$//" | highest 1 "$hold")
+            [[ -n $top ]] || return 1
+            part=$pre$top$suf; break
+          fi
+        done
+        base+=$part/
+      done
+      page=$(web "$base") || return 1
+      file_versions "$page" "$f" "$ver" | highest "$ver" "$hold" ;;
+    *) return 1 ;;
+  esac
+}
+# pmo check [pkg...]: compares the recipes with the sites of their programs, changes nothing
 cmd_check() {
-  local f p cur new found=0
-  for p in $(all_recipes); do
-    f=$(recipe_file "$p")
-    recipe_has "$p" latest || continue
-    new=$(bash -c 'deps=(); source "$1"; latest' pmo-latest "$f" 2>/dev/null) || continue
-    [[ -n $new ]] || continue
-    cur=$(recipe_var "$p" version)
+  local p cur new tmp n=0 found=0 rc total
+  local -a pkgs=("${@##*/}") unknown=() same=()
+  if (( ! ${#pkgs[@]} )); then mapfile -t pkgs < <(all_recipes); fi
+  for p in "${pkgs[@]}"; do recipe_exists "$p" || die "no recipe for '$p'"; done
+  for p in curl git; do command -v $p >/dev/null || die "pmo check needs $p"; done
+  total=${#pkgs[@]}; tmp=$(mktemp -d /tmp/pmo-check.XXXXXX)
+  msg "asking the sites of $total packages"
+  for p in "${pkgs[@]}"; do
+    ( rc=0; upstream "$p" > "$tmp/$p" 2>/dev/null || rc=$?; echo $rc > "$tmp/$p.rc" ) &
+    n=$((n + 1)); if (( n % 12 == 0 )); then [[ ! -t 2 ]] || printf '\r  %d/%d' "$n" "$total" >&2; wait; fi
+  done
+  wait; [[ ! -t 2 ]] || printf '\r            \r' >&2
+  for p in "${pkgs[@]}"; do
+    cur=$(recipe_var "$p" version); new=$(cat "$tmp/$p"); rc=$(cat "$tmp/$p.rc")
+    if [[ $rc == 2 ]]; then total=$((total - 1)); continue; fi      # our own packages
+    if [[ -z $new ]]; then unknown+=("$p"); continue; fi
     if [[ $new != "$cur" && $(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail -1) == "$new" ]]; then
-      printf '  %-16s %s -> %s%s%s\n' "$p" "$cur" "$C_G" "$new" "$C_0"; found=1
+      printf '  %-22s %-14s -> %s%s%s' "$p" "$cur" "$C_G" "$new" "$C_0"
+      [[ $(recipe_var "$p" danger) == 1 ]] && printf '  %score, try it in a virtual machine first%s' "$C_Y" "$C_0"
+      echo; found=$((found + 1))
     fi
   done
-  (( found )) || msg "no new upstream versions found"
+  rm -rf "$tmp"
+  echo
+  msg "$found of $total have a newer version, $((total - found - ${#unknown[@]})) are up to date"
+  if (( ${#unknown[@]} )); then msg "couldn't find out: ${unknown[*]}"; fi
+  return 0
 }
 
 cmd_sync() {
@@ -1144,8 +1243,6 @@ cmd_sync() {
   else
     warn "$PMO_RECIPES is not a git repository, nothing to sync"
   fi
-  msg "checking upstream"
-  cmd_check
 }
 
 # more recipe repositories: pmo repo add <git link> | remove <name> | list
@@ -1182,9 +1279,9 @@ pmo $PMO_VERSION — put me on 🔥
   pmo remove  <pkg...>       remove
   pmo update                 update everything whose recipe has a new version (or: upgrade)
   pmo rebuild [check]        rebuild packages that still use old libraries (check = only show)
-  pmo sync                   git pull recipes + check upstream
+  pmo sync                   download new recipes (git pull)
   pmo repo [add|remove|list] more recipe repositories, for example pmo-extra
-  pmo check                  which packages have new upstream versions
+  pmo check [pkg...]         compare the recipes with the newest releases of the programs
   pmo pack <pkg...|--all>    save installed packages as ready ones, to install without building
   pmo adopt <pkg|--all>      take over packages you built by hand from the book
   pmo track [-n name] [-v version] -- <cmd>
@@ -1247,7 +1344,7 @@ case $cmd in
   rebuild)   cmd_rebuild "$@" ;;
   info)      cmd_info "$@" ;;
   sync)      cmd_sync ;;
-  check)     cmd_check ;;
+  check)     cmd_check "$@" ;;
   list|ls)   cmd_list ;;
   search|s)  cmd_search "$@" ;;
   repo)      cmd_repo "$@" ;;

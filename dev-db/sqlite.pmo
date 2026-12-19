@@ -3,6 +3,7 @@ name=sqlite
 category=dev-db
 version=3540100
 url=https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz
+watch=https://github.com/sqlite/sqlite
 md5=5578c8ff43f5eb1ec671f0a2766b53c9
 sha256=
 deps=()

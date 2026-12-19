@@ -312,6 +312,22 @@ check "the environment wins" '[[ $(cat "$PMO_ROOT/usr/share/cf") == *-j5 ]]'
 echo danger=1 >> "$PMO_RECIPES/t/cf.pmo"; "$PMO" -y install cf > "$T/out" 2>&1
 check "core packages ignore CFLAGS" '[[ $(cat "$PMO_ROOT/usr/share/cf") == "|-j3" ]]'
 
+echo "newer versions (0.11.0)"
+W=$T/www; mkdir -p "$W"/flat "$W"/gcc/gcc-{16.2.0,16.3.0} "$W"/glib/{2.90,2.91} "$W"/nano/{v9,v10}
+touch "$W"/flat/foo-{1.2,1.10,2.0rc1,1.9}.tar.gz "$W"/flat/foobar-9.tar.gz "$W"/gcc/gcc-16.2.0/gcc-16.2.0.tar.xz "$W"/gcc/gcc-16.3.0/gcc-16.3.0.tar.xz \
+      "$W"/glib/2.90/glib-2.90.2.tar.xz "$W"/glib/2.91/glib-2.91.1.tar.xz "$W"/nano/v9/nano-9.4.tar.xz "$W"/nano/v10/nano-10.1.tar.xz "$W"/flat/ssh-{10.6p2,10.7p1}.tar.gz
+( cd "$W" && exec python3 -m http.server 18765 --bind 127.0.0.1 ) > /dev/null 2>&1 & web=$!
+export no_proxy=127.0.0.1; for i in 1 2 3 4 5 6 7 8 9 10; do curl -fs http://127.0.0.1:18765/ > /dev/null && break; sleep 0.3; done
+look() { printf 'name=%s\nversion=%s\nurl=http://127.0.0.1:18765/%s\ndeps=()\n%s\n' "$1" "$2" "$3" "${4:-}" > "$PMO_RECIPES/t/$1.pmo"; }
+look lk-foo 1.2 'flat/foo-$version.tar.xz'; look lk-gcc 16.2.0 'gcc/gcc-$version/gcc-$version.tar.xz'; look lk-glib 2.90.2 'glib/2.90/glib-$version.tar.xz'
+look lk-nano 9.4 'nano/v9/nano-$version.tar.xz'; look lk-ssh 10.6p2 'flat/ssh-$version.tar.gz'; look lk-hold 1.2 'flat/foo-$version.tar.gz' hold=1.2
+"$PMO" check lk-foo lk-gcc lk-glib lk-nano lk-ssh lk-hold > "$T/out" 2>&1
+check "check: a page with files, without rc" 'grep -qE "lk-foo +1.2 +-> .*1\.10" "$T/out"'
+check "check: directories named after versions" 'grep -qE "16\.3\.0" "$T/out" && grep -qE "2\.91\.1" "$T/out" && grep -qE "10\.1" "$T/out"'
+check "check: versions like 10.6p2" 'grep -qE "10\.7p1" "$T/out"'
+check "check: hold keeps the branch" '! grep -q "lk-hold.*->" "$T/out" && grep -q "5 of 6" "$T/out"'
+kill $web; rm -f "$PMO_RECIPES"/t/lk-*.pmo
+
 cd /
 rm -rf "$T"
 echo

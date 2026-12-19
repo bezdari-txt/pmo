@@ -142,6 +142,8 @@ Functions, called in this order **in one shell** (so `cd build` in `build()` is 
 | `package()`      | **yes**  | install into `$PKGDIR` (never into `/`) | same shell |
 | `post_install()` | no       | after the files are on the system: ldconfig, useradd... Runs only when `PMO_ROOT` is `/` | — |
 | `latest()`       | no       | echo the newest upstream version, used by `pmo check` | — |
+| `watch`          | no       | where `pmo check` looks instead of `url`: a git repository or a page with files | — |
+| `hold`           | no       | `hold=7`: `pmo check` reports only versions 7 and 7.* | — |
 
 Available in functions: `$PKGDIR` (staging dir), `$MAKEFLAGS`.
 All functions except `post_install` run under `set -e`.
@@ -251,7 +253,7 @@ a file owned by another package.
 | `pmo show <pkg>` | print the recipe (or the tracked command for `manual`). |
 | `pmo files <pkg>` | files owned by a package. |
 | `pmo owner <path>` | which package owns a file. |
-| `pmo check` | run every recipe's `latest()`, print packages with newer upstream versions. |
+| `pmo check [pkg...]` | compare recipes with upstream: git tags, PyPI, SourceForge, directory listings. Changes nothing. |
 | `pmo sync` | `git pull --ff-only` in `PMO_RECIPES` (if it is a git repo), then `check`. |
 | `-x` / `--stop` | stop at the first failed package (same as `PMO_STOP=1`). |
 | `-y` / `--yes` | answer yes to every question (for `track`: only when given before `track`). |
@@ -455,7 +457,7 @@ Known gaps (TODO):
   unpack `/var/lib/pmo/journal/glibc/old.tar` over the root from a live USB
 - glibc and gcc should be updated the book's careful way (temporary DESTDIR +
   replacing libraries in a safe order); right now they go through the normal merge
-- `latest()` exists only where someone wrote it
+- `pmo check` can't read every site: those packages are listed as "couldn't find out"
 - no USE flags, slots or binary packages
 
 ---
