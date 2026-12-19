@@ -1,9 +1,9 @@
 # the installer, pmo-boot (limine and its menu for every kernel in /boot)
 # and pmo-initramfs (asks for the passphrase of an encrypted disk)
 name=pmo-install
-version=6
-url=file:///var/db/pmo/recipes/files/pmo-install-6.tar.gz
-sha256=7dffe9a3e454be52b91034a5ef481803f69a5c13674117d7fda8c8e173d25b48
+version=7
+url=file:///var/db/pmo/recipes/files/pmo-install-7.tar.gz
+sha256=1f83d0c27a118dd5c92ea7da8e43c4d7f682e303e924601ef682612b5389e67e
 deps=(bash coreutils util-linux tar zstd curl openssl limine btrfs-progs dosfstools e2fsprogs)
 
 package() {

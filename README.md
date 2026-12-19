@@ -12,7 +12,7 @@ Any live Linux started in UEFI mode, with internet. **The chosen disk is erased.
 
 It asks for the disk, kernel, boot loader, users and language, then builds everything from source.
 File systems: btrfs, ext4, xfs, f2fs. The disk can be encrypted (LUKS2), then a passphrase is asked at every start.
-Stopped halfway? Start it again, it continues.
+Stopped halfway? Start it again: it offers to continue, or to erase everything and begin from zero.
 
 ## More programs
 

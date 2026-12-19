@@ -7,8 +7,8 @@
 #   pmo-install status     what is done
 #   pmo-install config     answer the questions again (everything except the partitions)
 #
-# the disk is asked for and erased only once. if a PMO-ROOT partition already exists, it is
-# used as it is and nothing is erased. all questions are at the start, then it works alone.
+# the disk is asked for and erased only once. if PMO Linux is already on a disk, the installer asks
+# whether to continue there or to erase it and begin again. all questions are at the start, then it works alone.
 # an encrypted disk: the partition has the label PMO-CRYPT, PMO-ROOT is inside of it.
 # IMG=/path/file.img SIZE=40G    work in an image file, disks are not touched
 set -Eeuo pipefail
@@ -244,7 +244,7 @@ disk_problem() {
   [[ -b $d ]] || { echo "no such disk"; return; }
   type=$(lsblk -dnro TYPE "$d")
   [[ $type == disk || ( $type == loop && ${PMO_FAKE_LIVE:-} == 1 ) ]] || { echo "this is a $type, not a whole disk"; return; }
-  used=$(lsblk -nro MOUNTPOINTS "$d" | sed 's/\\x0a/\n/g' | grep -v '^$' | sort -u | tr '\n' ' ' || true)
+  used=$(lsblk -nro MOUNTPOINTS "$d" | sed 's/\\x0a/\n/g' | grep -v '^$' | grep -vxF '[SWAP]' | sort -u | tr '\n' ' ' || true)
   [[ -z $used ]] || { echo "in use: $used"; return; }
   holders=$(lsblk -nro TYPE "$d" | grep -vE '^(disk|part|loop)$' | sort -u | tr '\n' ' ' || true)
   [[ -z $holders ]] || { echo "has open $holders(close it or reboot the live USB)"; return; }
@@ -279,6 +279,40 @@ part_of_root() {
   if [[ $ROOTDEV == /dev/mapper/* ]]; then lsblk -nrpso NAME,TYPE "$ROOTDEV" | awk '$2 == "part" {print $1; exit}'; else echo "$ROOTDEV"; fi
 }
 
+# what is on a partition with PMO Linux: "installed", "unfinished" or "encrypted"
+old_state() {
+  local t m s=unfinished
+  t=$(blkid -p -o value -s TYPE "$1" || true)
+  if [[ $t == crypto_LUKS ]]; then echo "encrypted"; return; fi
+  m=$(mktemp -d); if [[ $t == btrfs ]]; then mount -t btrfs -o ro,subvol=@ "$1" "$m" 2>/dev/null || true; else mount -o ro "$1" "$m" 2>/dev/null || true; fi
+  if [[ -e $m/var/lib/pmo-bootstrap/done/f-packages || -n $(ls "$m"/var/lib/pmo-bootstrap/done/d-* 2>/dev/null) ]]; then s=installed; fi
+  umount "$m" 2>/dev/null || true; rmdir "$m" 2>/dev/null || true
+  echo "$s"
+}
+# <partitions with PMO Linux>: sets OLD to continue or erase
+ask_old() {
+  local p what="" st=""
+  OLD=continue
+  [[ $CMD == build && ( -t 0 || ${PMO_FAKE_LIVE:-} == 1 ) ]] || return 0
+  for p in $1; do st=$(old_state "$p"); what+="$p ($(lsblk -dnro SIZE "$p"), $st) "; done
+  pick_ui; section "PMO Linux is already here"
+  if [[ $(wc -w <<< "$1") != 1 ]]; then HELP[continue]="impossible, there are several. the installer stops"
+  elif [[ $st == installed ]]; then HELP[continue]="keep the system, only finish what is missing"
+  else HELP[continue]="go on from the place where it stopped"; fi
+  HELP[erase]="delete it with all the files and install from the beginning"
+  ask OLD "found: ${what% }. what to do with it" continue 'continue|erase' "continue or erase"
+  if [[ $UI != text ]]; then clear; fi
+}
+# lets go of the old system: its swap and the open encrypted partition. nothing is erased here
+release_old() {
+  local s
+  while read -r s; do swapoff "$s" 2>/dev/null || true; done < <(blkid -c /dev/null -t LABEL=PMO-SWAP -o device || true)
+  if [[ -b $CRYPTDEV ]]; then
+    while read -r s; do if [[ $s == */swap/swapfile ]]; then swapoff "$s" 2>/dev/null || true; fi; done < <(awk 'NR > 1 {print $1}' /proc/swaps)
+    need_cryptsetup; cryptsetup close "${CRYPTDEV##*/}" || die "the old encrypted system is in use. reboot the live USB and start again"
+  fi
+}
+
 choose_and_erase() {
   local d bad answer
   is_live || die "not a live session. boot from the Linux Mint USB first: a running system can't erase its own disk"
@@ -307,7 +341,10 @@ choose_and_erase() {
   read -r -p "to erase it type: ERASE ${d#/dev/}   > " answer
   [[ $answer == "ERASE ${d#/dev/}" ]] || die "not confirmed, nothing was changed"
   bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
-  lsblk -nrpo NAME "$d" | tac | while read -r p; do wipefs -aq "$p"; done
+  # a live system likes to switch on any swap it sees. a swap that an interrupted run of this script
+  # switched on is not seen by lsblk and swapoff -a (another mount namespace), only by its name
+  lsblk -nrpo NAME "$d" | while read -r p; do swapoff "$p" 2>/dev/null || true; done
+  lsblk -nrpo NAME "$d" | tac | while read -r p; do wipefs -afq "$p"; done
   partition_disk "$d"
   say "$d is ready"
 }
@@ -396,9 +433,14 @@ attach() {
   if [[ -n $IMG ]]; then attach_image
   else
     ROOTDEV=$(blkid -c /dev/null -t LABEL=PMO-ROOT -o device || true)
+    c=$(blkid -c /dev/null -t LABEL=PMO-CRYPT -o device || true)
+    if [[ -n $ROOTDEV$c ]]; then
+      # an open encrypted system shows up twice, as the partition and as what is inside
+      ask_old "$(grep -vx "${CRYPTDEV}" <<< "$ROOTDEV"$'\n'"$c" | grep . | sort -u | tr '\n' ' ')"
+      if [[ $OLD == erase ]]; then release_old; ROOTDEV="" c=""; fi
+    fi
     n=$(grep -c . <<< "$ROOTDEV" || true)
     (( n <= 1 )) || die "several PMO-ROOT partitions: $(tr '\n' ' ' <<< "$ROOTDEV")"
-    c=$(blkid -c /dev/null -t LABEL=PMO-CRYPT -o device || true)
     if [[ -z $ROOTDEV && -n $c ]]; then
       [[ $c != *$'\n'* ]] || die "several PMO-CRYPT partitions: ${c//$'\n'/ }"
       open_crypt "$c"; ROOTDEV=$CRYPTDEV

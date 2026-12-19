@@ -12,7 +12,7 @@
 # this is only the starter: it downloads the newest installer and recipes and runs them.
 #   PMO_REPO=/path/pmo  use a local copy instead
 set -euo pipefail
-VERSION=6
+VERSION=7
 die() { printf '\e[31mxxx\e[0m %s\n' "$*" >&2; exit 1; }
 case ${1:-} in ""|build|enter|status|config) ;; --version) echo "pmo-install $VERSION"; exit ;; *) sed -n '2,13s/^# \?//p' "$0"; exit 1 ;; esac
 (( EUID == 0 )) || die "root only: sudo bash $0"
