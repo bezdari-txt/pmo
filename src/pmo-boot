@@ -1,6 +1,7 @@
 #!/bin/bash
 # copies limine to the ESP and writes /boot/limine.conf for every /boot/vmlinuz-*, newest first.
 # run inside the installed system (or in pmo-chroot), and again after every new kernel.
+# on an encrypted disk it also makes /boot/initramfs-*.img, see pmo-initramfs.
 #   EXTRA="quiet" pmo-boot      more kernel parameters
 set -euo pipefail
 die() { echo "xxx $*" >&2; exit 1; }
@@ -9,8 +10,16 @@ mountpoint -q /boot || die "mount /boot first"
 read -r src fs < <(findmnt -nro SOURCE,FSTYPE /)
 sub=""; [[ $src == *\[* ]] && { sub=${src#*\[/}; sub=${sub%\]}; }
 dev=${src%%\[*}
-part=$(blkid -p -o value -s PART_ENTRY_UUID "$dev") || true
-[[ -n $part ]] || die "$dev is not a plain partition. without an initramfs the kernel can't mount it"
+# an encrypted disk: the kernel gets a small system that asks for the passphrase
+crypt=""; dm=$(basename "$(readlink -f "$dev")"); disk=$dev
+if [[ -f /sys/class/block/$dm/dm/uuid ]]; then
+  [[ $(< "/sys/class/block/$dm/dm/uuid") == CRYPT-LUKS2-* ]] || die "$dev: only LUKS2 is supported"
+  crypt=$(< "/sys/class/block/$dm/dm/name")
+  disk=/dev/$(ls "/sys/class/block/$dm/slaves")
+  command -v cryptsetup >/dev/null || die "the disk is encrypted, and there is no cryptsetup: pmo install cryptsetup"
+fi
+part=$(blkid -p -o value -s PART_ENTRY_UUID "$disk") || true
+[[ -n $part ]] || die "$disk is not a partition of a GPT disk, can't boot from it"
 shopt -s nullglob
 kernels=$(for k in /boot/vmlinuz-*; do echo "${k##*/vmlinuz-}"; done | sort -Vr)
 [[ -n $kernels ]] || die "no /boot/vmlinuz-*: install a kernel first"
@@ -24,8 +33,17 @@ if ! cmp -s $efi $d/BOOTX64.EFI; then
   [[ ! -f $d/BOOTX64.EFI ]] || cp $d/BOOTX64.EFI $d/LIMINE-OLD.EFI
   cp $efi $d/BOOTX64.EFI.new; mv $d/BOOTX64.EFI.new $d/BOOTX64.EFI
 fi
-opts="root=PARTUUID=$part rootfstype=$fs rootwait${sub:+ rootflags=subvol=$sub} ro"
-entry() { printf '\n/%s\n  protocol: linux\n  path: boot():/vmlinuz-%s\n  cmdline: %s\n' "$1" "$2" "$3"; }
+if [[ -n $crypt ]]; then
+  for v in $kernels; do "$(dirname "$(readlink -f "$0")")/pmo-initramfs" "$v"; done
+  for i in /boot/initramfs-*.img; do v=${i##*/initramfs-}; [[ -f /boot/vmlinuz-${v%.img} ]] || rm -f "$i"; done
+  root="pmo.crypt=PARTUUID=$part root=/dev/mapper/$crypt"
+else root="root=PARTUUID=$part"; fi
+opts="$root rootfstype=$fs rootwait${sub:+ rootflags=subvol=$sub} ro"
+entry() {
+  printf '\n/%s\n  protocol: linux\n  path: boot():/vmlinuz-%s\n' "$1" "$2"
+  if [[ -n $crypt ]]; then printf '  module_path: boot():/initramfs-%s.img\n' "$2"; fi
+  printf '  cmdline: %s\n' "$3"
+}
 {
   echo "timeout: 5"
   echo "interface_branding: PMO Linux"

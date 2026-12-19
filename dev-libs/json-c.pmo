@@ -1,0 +1,14 @@
+name=json-c
+version=0.19
+url=https://s3.amazonaws.com/json-c_releases/releases/json-c-$version.tar.gz
+md5=5678f1373ba51e0041b574c0411c696b
+deps=(glibc cmake ninja)
+
+build() {
+  cmake -B build -G Ninja -D CMAKE_BUILD_TYPE=Release -D CMAKE_INSTALL_PREFIX=/usr \
+        -D CMAKE_INSTALL_LIBDIR=lib -D BUILD_STATIC_LIBS=OFF -D BUILD_TESTING=OFF
+  ninja -C build
+}
+package() {
+  DESTDIR="$PKGDIR" ninja -C build install
+}

@@ -1,0 +1,16 @@
+# the part of LVM2 that cryptsetup needs, without LVM itself
+name=device-mapper
+version=2.03.44
+url=https://sourceware.org/ftp/lvm2/LVM2.$version.tgz
+md5=4b27f144f039801df6b4b74c08bd09d2
+deps=(glibc udev util-linux pkgconf)
+
+build() {
+  ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --enable-pkgconfig --enable-udev_sync \
+              --with-udevdir=/usr/lib/udev/rules.d --with-thin=none --with-cache=none --with-vdo=none --with-writecache=none --with-integrity=none
+  make device-mapper
+}
+package() {
+  make -j1 DESTDIR="$PKGDIR" install_device-mapper
+  chmod -R u+w "$PKGDIR"/usr
+}

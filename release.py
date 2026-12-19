@@ -23,5 +23,5 @@ def pack(name, version, files, recipe):
     p.write_text(s); print(top)
 def ver(f, key): return re.search(rf'^{key}=([0-9.]+)', (root / f).read_text(), re.M)[1]
 pack('pmo', ver('src/pmo', 'PMO_VERSION'), [('src/pmo', 0o755), ('src/PMO.md', 0o644)], 'sys-apps/pmo.pmo')
-pack('pmo-install', ver('pmo-install', 'VERSION'), [('pmo-install', 0o755), ('src/pmo-boot', 0o755)], 'sys-apps/pmo-install.pmo')
+pack('pmo-install', ver('pmo-install', 'VERSION'), [('pmo-install', 0o755), ('src/pmo-boot', 0o755), ('src/pmo-initramfs', 0o755)], 'sys-apps/pmo-install.pmo')
 pack('pmo-release', RELEASE, [('src/release/os-release', 0o644), ('src/release/logo.txt', 0o644)], 'sys-apps/pmo-release.pmo')

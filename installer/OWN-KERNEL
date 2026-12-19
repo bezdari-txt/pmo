@@ -16,6 +16,7 @@ Do it inside the system: from the live drive, "bash pmo-install enter".
 
    There is no initramfs, so these must be built in (=y), not modules: the driver of the disk
    (NVMe, AHCI...), BTRFS_FS, VFAT_FS, EFI_PARTITION, DEVTMPFS, DEVTMPFS_MOUNT, EFI_STUB.
+   Encrypted disk: also BLK_DEV_INITRD, RD_ZSTD, BLK_DEV_DM, DM_CRYPT, CRYPTO_XTS, CRYPTO_AES.
    The firmware is compressed: FW_LOADER_COMPRESS=y and FW_LOADER_COMPRESS_ZSTD=y.
 
 3. Build and install

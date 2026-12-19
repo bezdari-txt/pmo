@@ -128,6 +128,7 @@ Variables:
 | `md5`      | no       | checksum used when `sha256` is empty (the LFS book only publishes md5) |
 | `deps`     | no       | bash array of package names that must be installed first |
 | `extra`    | no       | bash array of `"url checksum [new name]"` strings: patches and other extra files. md5 or sha256. A path without `://` is a file next to the recipe |
+| `provides` | no       | other package names this one can stand for, see 4.2.3 |
 | `danger`   | no       | `1` = core/toolchain package, pmo asks twice before installing to the real root |
 
 If both `sha256` and `md5` are empty pmo prints the file's sha256 and asks whether to continue.
@@ -161,6 +162,14 @@ so `cp foo "$PKGDIR"/usr/lib` works; empty dirs are pruned after `package()`.
 build system (meson, cmake, configure, cargo, python, make), computes the sha256, guesses the
 dependencies by `.pc` files and writes a draft to `PMO_RECIPES/local/`. It runs no code from the archive.
 A draft is a starting point: check the dependencies and options before installing.
+
+### 4.2.3 Ready packages on GitHub
+
+`pmo makebin llvm` packs the installed llvm and writes a recipe `llvm-bin`, which downloads that file instead
+of compiling. Upload the file to the release `bin` of the repository and put the recipe into it.
+`provides=llvm` in the recipe means that everyone who needs `llvm` is happy with `llvm-bin`; the two can't be
+installed together. Another place for the files: `PMO_RELEASES=<url>`. Build such packages without
+`-march=native`, otherwise they work only on the same processor.
 
 ### 4.2.2 Ports from CRUX
 

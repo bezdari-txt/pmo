@@ -9,6 +9,7 @@
 #
 # the disk is asked for and erased only once. if a PMO-ROOT partition already exists, it is
 # used as it is and nothing is erased. all questions are at the start, then it works alone.
+# an encrypted disk: the partition has the label PMO-CRYPT, PMO-ROOT is inside of it.
 # IMG=/path/file.img SIZE=40G    work in an image file, disks are not touched
 set -Eeuo pipefail
 umask 022
@@ -87,12 +88,13 @@ check_host() {
 }
 
 # ---------- questions ----------
-CONF_KEYS="HOSTNAME_ USER_ ROOT_HASH USER_HASH TZ_ LANG_ KEYMAP_ FONT_ ESP_MB SWAP_GB ROOT_GB COMPRESS SPLIT_HOME JOBS TESTS INIT LOADER KERNEL KVER FIRMWARE EXTRA MODE EDITOR_ KEDIT CFLAGS_ PACKAGES SERVICES GROUPS_"
+CONF_KEYS="HOSTNAME_ USER_ ROOT_HASH USER_HASH TZ_ LANG_ KEYMAP_ FONT_ ESP_MB SWAP_GB ROOT_GB CRYPT COMPRESS SPLIT_HOME JOBS TESTS INIT LOADER KERNEL KVER FIRMWARE EXTRA MODE EDITOR_ KEDIT CFLAGS_ PACKAGES SERVICES GROUPS_"
 HOSTNAME_=pmo USER_="" ROOT_HASH="" USER_HASH="" TZ_="" LANG_=en_US.UTF-8 KEYMAP_=us FONT_=""
-ESP_MB=1024 SWAP_GB="" ROOT_GB=0 COMPRESS=1 SPLIT_HOME=1 JOBS=$AUTO_JOBS TESTS=0
+ESP_MB=1024 SWAP_GB="" ROOT_GB=0 CRYPT=0 COMPRESS=1 SPLIT_HOME=1 JOBS=$AUTO_JOBS TESTS=0
 INIT="" LOADER="" KERNEL="" KVER="" FIRMWARE=1 EXTRA=""
 MODE="" EDITOR_=nano KEDIT=0 CFLAGS_="" PACKAGES="doas" SERVICES="dhcpcd" GROUPS_=wheel,audio,video,input
 LOADERS="limine none"
+PASSPHRASE=""                     # of the encrypted disk, never written anywhere
 . "$HERE/ui.sh"
 
 # how to install, which editor, which loaders this live system can set up
@@ -125,6 +127,7 @@ questions() {   # <1 = also ask about partitions>
       USER_=${USER_:-user} INIT=${INIT:-openrc} KERNEL=${KERNEL:-lts} LOADER=${LOADER:-limine}; KVER=${KVER:-auto}
       edit_settings "$1"
       section "Passwords"; ask_password ROOT_HASH root; ask_password USER_HASH "$USER_"
+      if [[ $1 == 1 && $CRYPT == 1 ]]; then ask_passphrase; fi
       kernel_choice
       # the list of options is ready now, so that nothing has to be asked in the middle of the build
       if [[ $KEDIT == 1 && $KERNEL != own ]]; then
@@ -157,6 +160,8 @@ questions() {   # <1 = also ask about partitions>
         section "Disk"
         ask SWAP_GB "swap partition, GB (0 = none, RAM is $ram GB, hibernation needs at least that much)" "$SWAP_GB" '0|[1-9][0-9]{0,2}' "a whole number"
         ask ROOT_GB "PMO Linux partition, GB (0 = all the remaining space)" "$ROOT_GB" '0|[3-9][0-9]|[1-9][0-9]{2,4}' "0, or at least 30"
+        ask_yes CRYPT "encrypt the disk (asks for a passphrase at every start, no hibernation)" "$CRYPT"
+        if [[ $CRYPT == 1 ]]; then ask_passphrase; fi
       fi
       system_questions
       section "Build"
@@ -193,7 +198,7 @@ system_questions() {
   HELP[own]="none now, you build it later. doesn't boot until then"
   ask KERNEL "kernel" "${KERNEL:-lts}" 'lts|newest|own' "lts, newest or own"
   kernel_choice
-  if [[ $KERNEL == own ]]; then l="limine none"; fi
+  if [[ $KERNEL == own || $CRYPT == 1 ]]; then l="limine none"; fi
   [[ " $l " == *" ${LOADER:-limine} "* ]] || LOADER=limine
   ask_yes FIRMWARE "firmware for wi-fi, video, bluetooth (650 MB to download)" "$FIRMWARE"
   HELP[limine]="small and simple, the default"; HELP[grub]="the well-known one"; HELP[efistub]="no menu, UEFI starts the kernel itself"; HELP[none]="set it up by hand"
@@ -207,6 +212,7 @@ show_config() {
     local root="all the rest" c=off h="inside the system"
     [[ $ROOT_GB == 0 ]] || root="$ROOT_GB GB"; [[ $COMPRESS == 0 ]] || c=zstd; [[ $SPLIT_HOME == 0 ]] || h="own subvolume"
     echo "  disk      boot $ESP_MB MB, system $root, swap $SWAP_GB GB, compression $c, /home: $h"
+    echo "  encrypted $( [[ $CRYPT == 1 ]] && echo "yes, LUKS2. a forgotten passphrase = no data" || echo no )"
   fi
   echo "  boot      $INIT, kernel $KERNEL$( [[ $KERNEL == own ]] || echo " $KVER"), $LOADER"
   echo "  build     $JOBS processes${CFLAGS_:+, $CFLAGS_}, tests: $( [[ $TESTS == 1 ]] && echo yes || echo no )"
@@ -244,6 +250,31 @@ disk_problem() {
   (( size >= 40 * 1000 ** 3 || ${PMO_FAKE_LIVE:-0} == 1 )) || echo "smaller than 40 GB"
 }
 
+need_cryptsetup() {
+  command -v cryptsetup >/dev/null && return
+  say "installing cryptsetup into the live session"
+  if command -v apt-get >/dev/null; then apt-get install -y -q cryptsetup-bin >/dev/null 2>&1 || true
+  elif command -v pacman >/dev/null; then pacman -S --noconfirm --needed cryptsetup >/dev/null 2>&1 || true; fi
+  command -v cryptsetup >/dev/null || die "no cryptsetup in this live system, install it and start again. nothing was changed"
+}
+CRYPTDEV=/dev/mapper/pmo-root
+# an encrypted disk after a reboot of the live system
+open_crypt() {   # <partition>
+  local i
+  need_cryptsetup
+  if [[ -b $CRYPTDEV ]]; then return; fi
+  [[ -t 0 || ${PMO_FAKE_LIVE:-} == 1 ]] || die "$1 is encrypted, run it in a terminal"
+  for i in 1 2 3; do
+    read -r -s -p "passphrase of $1: " PASSPHRASE || die "no passphrase"; echo
+    if printf %s "$PASSPHRASE" | cryptsetup open --key-file - "$1" "${CRYPTDEV##*/}"; then PASSPHRASE=""; return; fi
+  done
+  die "wrong passphrase"
+}
+# the partition the system lives on: the same device, or the one under the encryption
+part_of_root() {
+  if [[ $ROOTDEV == /dev/mapper/* ]]; then lsblk -nrpso NAME,TYPE "$ROOTDEV" | awk '$2 == "part" {print $1; exit}'; else echo "$ROOTDEV"; fi
+}
+
 choose_and_erase() {
   local d bad answer
   is_live || die "not a live session. boot from the Linux Mint USB first: a running system can't erase its own disk"
@@ -264,6 +295,7 @@ choose_and_erase() {
   fi
   bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
   layout_problem "$d"
+  if [[ $CRYPT == 1 ]]; then need_cryptsetup; fi
   echo; printf '\e[1;31mEVERYTHING on %s will be erased:\e[0m\n' "$d"
   lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL "$d"
   echo "there is no way back."
@@ -272,7 +304,6 @@ choose_and_erase() {
   bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
   lsblk -nrpo NAME "$d" | tac | while read -r p; do wipefs -aq "$p"; done
   partition_disk "$d"
-  ROOTDEV=$(part "$d" 2)
   say "$d is ready"
 }
 settle_parts() {
@@ -286,23 +317,36 @@ layout_problem() {
     || die "$1 has only $((mb / 1024)) GB, that's not enough for these sizes. nothing was changed, start again"
 }
 # 1 = boot (ESP), 2 = system, 3 = swap. the system gets 64 MB less than its partition:
-# room for a LUKS2 header later
+# room for a LUKS2 header later. with encryption swap is a file inside, so there is no partition 3
 partition_disk() {
-  local d=$1 mb root size
+  local d=$1 mb root size swap=$SWAP_GB
+  if [[ $CRYPT == 1 ]]; then swap=0; fi
   mb=$(( $(blockdev --getsize64 "$d") / 1048576 ))
-  root=$(( ROOT_GB == 0 ? mb - ESP_MB - SWAP_GB * 1024 - 4 : ROOT_GB * 1024 ))
+  root=$(( ROOT_GB == 0 ? mb - ESP_MB - swap * 1024 - 4 : ROOT_GB * 1024 ))
   { echo "label: gpt"
     echo "size=${ESP_MB}MiB, type=U, name=\"PMO-ESP\""
     echo "size=${root}MiB, type=L, name=\"PMO-ROOT\""
-    if [[ $SWAP_GB != 0 ]]; then echo "size=${SWAP_GB}GiB, type=S, name=\"PMO-SWAP\""; fi
+    if [[ $swap != 0 ]]; then echo "size=${swap}GiB, type=S, name=\"PMO-SWAP\""; fi
   } | sfdisk -q --wipe always "$d"
   udevadm settle 2>/dev/null || true
   settle_parts "$d"
   size=$(blockdev --getsize64 "$(part "$d" 2)")
   mkfs.vfat -F32 -n PMO-ESP "$(part "$d" 1)" >/dev/null
-  if [[ $SWAP_GB != 0 ]]; then mkswap -q -L PMO-SWAP "$(part "$d" 3)"; fi
+  if [[ $swap != 0 ]]; then mkswap -q -L PMO-SWAP "$(part "$d" 3)"; fi
   # the system partition last: its label means "this disk is ready"
-  mkfs.btrfs -q -f -L PMO-ROOT -b $(( (size / 1048576 - 64) * 1048576 )) "$(part "$d" 2)"
+  ROOTDEV=$(part "$d" 2)
+  if [[ $CRYPT == 1 ]]; then
+    [[ -n $PASSPHRASE ]] || die "no passphrase for the encryption"
+    [[ ! -b $CRYPTDEV ]] || die "$CRYPTDEV is in use: cryptsetup close ${CRYPTDEV##*/}"
+    say "encrypting"
+    printf %s "$PASSPHRASE" | cryptsetup luksFormat -q --type luks2 --label PMO-CRYPT --key-file - "$ROOTDEV"
+    # discards: an SSD stays fast. someone with the disk in hands can see which blocks are free, not what is in the others
+    printf %s "$PASSPHRASE" | cryptsetup open --allow-discards --persistent --key-file - "$ROOTDEV" "${CRYPTDEV##*/}"
+    PASSPHRASE="" ROOTDEV=$CRYPTDEV
+    mkfs.btrfs -q -f -L PMO-ROOT "$ROOTDEV"
+  else
+    mkfs.btrfs -q -f -L PMO-ROOT -b $(( (size / 1048576 - 64) * 1048576 )) "$ROOTDEV"
+  fi
 }
 
 # ---------- image file instead of a disk (IMG=...) ----------
@@ -318,19 +362,28 @@ attach_image() {
   LOOP=$(losetup -j "$IMG" | head -1 | cut -d: -f1)      # never attach one image twice
   if [[ -z $LOOP ]]; then LOOP=$(losetup -fP --show "$IMG"); fi
   if [[ $(blkid -p -o value -s PTTYPE "$LOOP" || true) != gpt ]]; then
-    questions 1; layout_problem "$LOOP"; partition_disk "$LOOP"
-  else settle_parts "$LOOP"; fi
-  ROOTDEV=${LOOP}p2
+    questions 1; layout_problem "$LOOP"; if [[ $CRYPT == 1 ]]; then need_cryptsetup; fi; partition_disk "$LOOP"
+  else
+    settle_parts "$LOOP"; ROOTDEV=${LOOP}p2
+    if [[ $(blkid -p -o value -s TYPE "$ROOTDEV") == crypto_LUKS ]]; then open_crypt "$ROOTDEV"; ROOTDEV=$CRYPTDEV; fi
+  fi
 }
 
 LOOP=""
 attach() {
-  local n opts
+  local n opts c
   if [[ -n $IMG ]]; then attach_image
   else
     ROOTDEV=$(blkid -c /dev/null -t LABEL=PMO-ROOT -o device || true)
     n=$(grep -c . <<< "$ROOTDEV" || true)
     (( n <= 1 )) || die "several PMO-ROOT partitions: $(tr '\n' ' ' <<< "$ROOTDEV")"
+    c=$(blkid -c /dev/null -t LABEL=PMO-CRYPT -o device || true)
+    if [[ -z $ROOTDEV && -n $c ]]; then
+      [[ $c != *$'\n'* ]] || die "several PMO-CRYPT partitions: ${c//$'\n'/ }"
+      open_crypt "$c"; ROOTDEV=$CRYPTDEV
+      # stopped right between the encryption and the file system
+      if [[ -z $(blkid -p -o value -s TYPE "$ROOTDEV" || true) ]]; then mkfs.btrfs -q -L PMO-ROOT "$ROOTDEV"; fi
+    fi
     if [[ -z $ROOTDEV ]]; then
       [[ $CMD == build ]] || die "no PMO-ROOT partition found, run pmo-install first"
       questions 1
@@ -353,6 +406,16 @@ attach() {
   opts=noatime; if [[ $COMPRESS == 1 ]]; then opts+=,compress=zstd:1; fi
   mount -t btrfs -o "subvol=@,$opts" "$ROOTDEV" "$LFS"
   if [[ -d $TOP/@home ]]; then mkdir -p "$LFS/home"; mount -t btrfs -o "subvol=@home,$opts" "$ROOTDEV" "$LFS/home"; fi
+  # the swap of an encrypted disk: a file in its own subvolume, so that snapshots don't touch it
+  if [[ $CRYPT == 1 && ${SWAP_GB:-0} != 0 && ! -s $LFS/swap/swapfile ]]; then
+    if [[ ! -d $LFS/swap ]]; then btrfs -q subvolume create "$LFS/swap"; fi
+    chmod 700 "$LFS/swap"; rm -f "$LFS/swap/swapfile"
+    if ! btrfs filesystem mkswapfile --size "${SWAP_GB}g" "$LFS/swap/swapfile" >/dev/null 2>&1; then
+      rm -f "$LFS/swap/swapfile"; touch "$LFS/swap/swapfile"; chattr +C "$LFS/swap/swapfile"; chmod 600 "$LFS/swap/swapfile"
+      fallocate -l "${SWAP_GB}G" "$LFS/swap/swapfile"; mkswap -q "$LFS/swap/swapfile"
+    fi
+  fi
+  if [[ $CMD == build && -z $IMG && -z ${PMO_FAKE_LIVE:-} && -s $LFS/swap/swapfile ]]; then swapon "$LFS/swap/swapfile" 2>/dev/null || true; fi
   # swap helps gcc on small RAM, a live session keeps its own files in RAM too
   if [[ $CMD == build && -z $IMG && -z ${PMO_FAKE_LIVE:-} && -n $(blkid -t LABEL=PMO-SWAP -o device || true) ]]; then
     swapon -L PMO-SWAP 2>/dev/null || true
@@ -540,7 +603,7 @@ base_system() {
 
 # chapters 9-10: the answers, services and fstab
 configure_system() {
-  local f=$LFS/etc opts=noatime uuid esp swap log=$STATE/log/9-config.log t
+  local f=$LFS/etc opts=noatime uuid pd esp swap log=$STATE/log/9-config.log t
   if is_done 9-config; then return; fi
   say "9-config: name, users, language, services, fstab"
   if ! is_done 9-services; then
@@ -584,13 +647,14 @@ EOF
   # fstab by UUID: names like nvme0n1p2 may change
   if [[ $COMPRESS == 1 ]]; then opts+=,compress=zstd:1; fi
   uuid=$(blkid -p -o value -s UUID "$ROOTDEV")
-  esp=$(blkid -p -o value -s UUID "${ROOTDEV%2}1"); swap=$(blkid -p -o value -s UUID "${ROOTDEV%2}3" 2>/dev/null || true)
+  pd=$(part_of_root); esp=$(blkid -p -o value -s UUID "${pd%2}1"); swap=$(blkid -p -o value -s UUID "${pd%2}3" 2>/dev/null || true)
   [[ -n $uuid && -n $esp ]] || die "can't read partition UUIDs"
   { echo "# file system  mount-point  type  options  dump  fsck"
     echo "UUID=$uuid  /      btrfs  subvol=@,$opts  0  0"
     if [[ -d $TOP/@home ]]; then echo "UUID=$uuid  /home  btrfs  subvol=@home,$opts  0  0"; fi
     echo "UUID=$esp  /boot  vfat  noatime,umask=0077  0  2"
-    if [[ -n $swap ]]; then echo "UUID=$swap  swap   swap   pri=1  0  0"; fi
+    if [[ -n $swap ]]; then echo "UUID=$swap  swap   swap   pri=1  0  0"
+    elif [[ -s $LFS/swap/swapfile ]]; then echo "/swap/swapfile  swap  swap  pri=1  0  0"; fi
   } > "$f/fstab"
   # without /etc/shadow the hashes would land in the world-readable /etc/passwd
   [[ -f $f/shadow ]] || die "/etc/shadow is missing: the setup of shadow didn't run"
@@ -622,11 +686,13 @@ EOF
 EXTRAS="ca-certificates curl pmo pmo-release limine btrfs-progs dosfstools dhcpcd wpa-supplicant git pmo-install"
 mount_boot() {
   mkdir -p "$LFS/boot"
-  if ! mountpoint -q "$LFS/boot"; then mount "${ROOTDEV%2}1" "$LFS/boot"; fi
+  local pd; pd=$(part_of_root)
+  if ! mountpoint -q "$LFS/boot"; then mount "${pd%2}1" "$LFS/boot"; fi
 }
 more_packages() {
   local log=$STATE/log/a-packages.log t0=$SECONDS p l
   if is_done a-packages; then return; fi
+  if [[ $CRYPT == 1 ]]; then EXTRAS+=" cryptsetup"; fi
   say "packages: $EXTRAS"
   cp -L /etc/resolv.conf "$LFS/etc/resolv.conf"
   # the new system can't download anything before it has curl: these two are fetched from here

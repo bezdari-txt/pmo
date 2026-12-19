@@ -1,0 +1,13 @@
+name=popt
+version=1.19
+url=https://ftp.osuosl.org/pub/rpm/popt/releases/popt-1.x/popt-$version.tar.gz
+md5=eaa2135fddb6eb03f2c87ee1823e5a78
+deps=(glibc gettext)
+
+build() {
+  ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --disable-static
+  make
+}
+package() {
+  make DESTDIR="$PKGDIR" install
+}

@@ -80,6 +80,27 @@ ask_password() {   # <variable> <whose>
   printf -v "$1" '%s' "$(openssl passwd -6 -stdin <<< "$a")"
 }
 
+# the keyboard is always english when the disk is being opened, so only what can be typed on it
+ask_passphrase() {
+  local a b err=""
+  while :; do
+    if [[ $UI == text ]]; then
+      read -r -s -p "  passphrase for the disk (12 characters or more, english letters): " a || die "no answer, nothing was changed"; echo
+      read -r -s -p "  again: " b || die "no answer, nothing was changed"; echo
+    else
+      if ! a=$(win --passwordbox "${err:+$err
+
+}Passphrase for the disk: 12 characters or more, english letters, digits and signs. If you forget it, the data is lost" 12 66); then quit_ui; continue; fi
+      if ! b=$(win --passwordbox "Once more: passphrase for the disk" 11 60); then quit_ui; continue; fi
+    fi
+    if [[ $a != "$b" ]]; then err="They differ, try again."
+    elif (( ${#a} < 12 )); then err="Too short: at least 12 characters."
+    elif [[ $(LC_ALL=C tr -d ' -~' <<< "$a" | tr -d '\n' | wc -c) != 0 ]]; then err="Only english letters, digits and signs: the keyboard is english at that moment."
+    else PASSPHRASE=$a; return; fi
+    if [[ $UI == text ]]; then echo "    $err"; fi
+  done
+}
+
 # ---------- detailed mode: files in an editor ----------
 edit() {   # <file>
   [[ -t 0 ]] || die "an editor needs a terminal"
@@ -92,6 +113,7 @@ settings_table() {
 esp_mb|ESP_MB|25[6-9]|2[6-9][0-9]|[3-9][0-9]{2}|[1-9][0-9]{3}|boot partition for kernels, MB
 root_gb|ROOT_GB|0|[3-9][0-9]|[1-9][0-9]{2,4}|system partition, GB. 0 = all the remaining space
 swap_gb|SWAP_GB|0|[1-9][0-9]{0,2}|swap partition, GB. 0 = none
+encrypt|CRYPT|yes|no|encrypt the disk with LUKS2. a passphrase at every start, swap becomes a file, loader limine or none
 compress|COMPRESS|yes|no|compress files with zstd
 separate_home|SPLIT_HOME|yes|no|/home in its own btrfs subvolume
 EOF
@@ -120,7 +142,7 @@ cflags|CFLAGS_|[A-Za-z0-9=_. -]*|for the compiler. -march=native is faster, but 
 tests|TESTS|yes|no|tests of glibc, binutils and gcc, adds hours
 EOF
 }
-BOOLS=" COMPRESS SPLIT_HOME KEDIT FIRMWARE TESTS "
+BOOLS=" CRYPT COMPRESS SPLIT_HOME KEDIT FIRMWARE TESTS "
 # the last column is the description, the second is the variable, everything between is the regex
 split_row() { R_KEY=${1%%|*}; local x=${1#*|}; R_VAR=${x%%|*}; x=${x#*|}; R_HELP=${x##*|}; R_RE=${x%|*}; if [[ $R_RE == LOADERS ]]; then R_RE=${LOADERS// /|}; R_HELP="$R_HELP: $LOADERS"; fi; }
 edit_settings() {   # <1 = with the disk>
@@ -151,6 +173,7 @@ edit_settings() {   # <1 = with the disk>
     if reserved_user "$USER_"; then errs+="user: the name \"$USER_\" is taken by the system"$'\n'; fi
     if [[ ! -f /usr/share/zoneinfo/$TZ_ ]]; then errs+="timezone: no such zone \"$TZ_\", see /usr/share/zoneinfo"$'\n'; fi
     if [[ $KERNEL == own && $LOADER != limine && $LOADER != none ]]; then errs+="loader: with your own kernel only limine or none"$'\n'; fi
+    if [[ $CRYPT == 1 && $LOADER != limine && $LOADER != none ]]; then errs+="loader: with an encrypted disk only limine or none"$'\n'; fi
     if [[ -z $errs ]]; then break; fi
     TITLE="Fix these lines"; note "${errs}
 The editor opens again."

@@ -1,0 +1,15 @@
+# encrypted disks (LUKS)
+name=cryptsetup
+version=2.8.9
+url=https://www.kernel.org/pub/linux/utils/cryptsetup/v2.8/cryptsetup-$version.tar.xz
+md5=726e0db8a08cbbd447e33f2b08960f68
+deps=(device-mapper json-c popt openssl util-linux pkgconf gettext)
+
+build() {
+  ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --disable-static \
+              --disable-ssh-token --disable-asciidoc
+  make
+}
+package() {
+  make DESTDIR="$PKGDIR" install
+}

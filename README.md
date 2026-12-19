@@ -11,6 +11,7 @@ Any live Linux started in UEFI mode, with internet. **The chosen disk is erased.
     sudo bash pmo-install
 
 It asks for the disk, kernel, boot loader, users and language, then builds everything from source.
+The disk can be encrypted (LUKS2), then a passphrase is asked at every start.
 Stopped halfway? Start it again, it continues.
 
 ## More programs

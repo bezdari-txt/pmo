@@ -401,6 +401,21 @@ crux_sign opt/cx "cx-1.2.3.tar.gz cxdata-5.tar.gz two.txt cx.patch"; "$PMO" -y i
 check "import: update takes new versions and keeps the old recipe" 'grep -q "1.2.3-3" "$PMO_RECIPES/local/cx.pmo" && grep -q "1.2.3-2" "$PMO_RECIPES/local/cx.pmo.old"'
 kill $web; unset PMO_CRUX
 
+echo "pkg-bin and provides (0.13.0)"
+export PMO_PKGS=$T/pkgs13 PMO_RELEASES=file://$T/pkgs13
+pkg big 3 'all:\ninstall:\n\tinstall -Dm755 Makefile $(DESTDIR)/usr/bin/big\n\tchmod 4755 $(DESTDIR)/usr/bin/big\n'
+recipe t big 3 ""; pkg user 1 'all:\ninstall:\n\tinstall -Dm644 Makefile $(DESTDIR)/usr/share/user\n'; recipe t user 1 big
+"$PMO" -y install big > "$T/out" 2>&1; "$PMO" -y makebin big > "$T/out" 2>&1
+check "makebin writes a file and a recipe" '[[ -s $PMO_PKGS/big-bin.pmo ]] && grep -q "^provides=big" "$PMO_PKGS/big-bin.pmo"'
+cp "$PMO_PKGS/big-bin.pmo" "$PMO_RECIPES/t/"
+check "big and big-bin don't live together" '! "$PMO" -y install big-bin > "$T/out" 2>&1 && grep -q "same thing" "$T/out"'
+"$PMO" -y remove big > "$T/out" 2>&1; "$PMO" -y install user big-bin > "$T/out" 2>&1
+check "big-bin is taken instead of big, before the one who needs it" '[[ -u $PMO_ROOT/usr/bin/big && -d $PMO_DB/big-bin && ! -d $PMO_DB/big && -d $PMO_DB/user && ! -e $PMO_ROOT/.PMO ]] && grep -q "big-bin" "$T/out"'
+check "what it gives is seen when removing" '! "$PMO" -y remove big-bin > "$T/out" 2>&1 && grep -q "needed by user" "$T/out"'
+check "building big asks to remove big-bin first" '! "$PMO" -y install big > "$T/out" 2>&1 && grep -q "remove big-bin first" "$T/out"'
+"$PMO" -y update > "$T/out" 2>&1
+check "update doesn't bring big back" '[[ ! -d $PMO_DB/big ]]'
+
 cd /
 rm -rf "$T"
 echo

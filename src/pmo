@@ -6,7 +6,7 @@
 set -uo pipefail
 umask 022   # a stricter umask would leak into / and /usr through the merge
 
-PMO_VERSION=0.12.0
+PMO_VERSION=0.13.0
 
 # ---------- settings (override with environment variables) ----------
 PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
@@ -27,6 +27,8 @@ PMO_WORK="${PMO_WORK:-/tmp/pmo-work}"                      # build scratch space
 PMO_PKGS="${PMO_PKGS:-/var/cache/pmo/packages}"            # ready (already built) packages
 PMO_PACK="${PMO_PACK:-0}"                                  # 1 = save a ready package after every build
 PMO_BIN="${PMO_BIN:-0}"                                    # 1 = use ready packages instead of building
+# where the files of "pmo makebin" are uploaded, goes into url= of the recipe
+PMO_RELEASES="${PMO_RELEASES:-https://github.com/bezdari-txt/pmo-extra/releases/download/bin}"
 PMO_JOBS="${PMO_JOBS:-$(nproc 2>/dev/null || echo 1)}"
 PMO_TEST="${PMO_TEST:-0}"                                  # 1 = run check() from recipes
 # directories scanned by "pmo track" (relative to PMO_ROOT)
@@ -130,11 +132,34 @@ installed_deps() {
   recipe_meta "$PMO_DB/$1/recipe" deps | tr '\n' ' ' 
 }
 
+# provides=llvm in llvm-bin: whoever needs llvm is happy with llvm-bin
+installed_provides() { [[ ! -f $PMO_DB/$1/recipe ]] || recipe_meta "$PMO_DB/$1/recipe" provides; }
+declare -A _prov=()
+find_providers() {   # <packages that are being installed>: fills _prov[what]=who
+  local d p v
+  _prov=()
+  while IFS= read -r d; do
+    d=${d%/recipe}; p=${d##*/}
+    for v in $(installed_provides "$p"); do _prov[$v]=$p; done
+  done < <(grep -ls '^provides=' "$PMO_DB"/*/recipe)
+  for p in "$@"; do
+    recipe_exists "$p" || continue
+    for v in $(recipe_var "$p" provides); do
+      is_installed "$v" && die "$v is installed, and $p is the same thing. nothing to do"
+      _prov[$v]=$p
+    done
+  done
+  for p in "$@"; do
+    [[ -z ${_prov[$p]:-} ]] || die "${_prov[$p]} already gives $p. to build $p instead: remove ${_prov[$p]} first"
+  done
+}
+
 # ---------- dependencies: topological sort ----------
 declare -A _mark
 _order=()
 resolve() {
   local p=$1 d
+  if [[ -n ${_prov[$p]:-} ]] && ! is_installed "$p"; then p=${_prov[$p]}; fi
   case "${_mark[$p]:-}" in
     done) return 0 ;;
     tmp)  die "dependency cycle at '$p'" ;;
@@ -668,6 +693,7 @@ run_plan() {
   for p in "${plan[@]}"; do
     bad=""
     for d in $(recipe_var "$p" deps); do
+      d=${_prov[$d]:-$d}
       [[ -n ${broken[$d]:-} ]] && bad=$d
     done
     if [[ $PMO_STOP == 1 && ${#failed[@]} -gt 0 ]]; then
@@ -711,6 +737,7 @@ cmd_install() {
   set -- "${@##*/}"
   (( $# )) || die "install what? pmo install <package>"
   local p; _order=(); _mark=()
+  find_providers "$@"
   for p in "$@"; do resolve "$p"; done
   local -a plan=()
   for p in "${_order[@]}"; do
@@ -722,6 +749,7 @@ cmd_install() {
 
 cmd_update() {
   local p v nv d; _order=(); _mark=()
+  find_providers
   for d in "$PMO_DB"/*/; do
     [[ -d $d ]] || continue
     p=$(basename "$d")
@@ -745,13 +773,15 @@ cmd_update() {
 cmd_remove() {
   set -- "${@##*/}"
   (( $# )) || die "remove what? pmo remove <package>"
-  local p q
+  local p q v
   for p in "$@"; do is_installed "$p" || die "$p is not installed"; done
   for p in "$@"; do
     for d in "$PMO_DB"/*/; do
       q=$(basename "$d")
       [[ " $* " == *" $q "* ]] && continue
-      [[ " $(installed_deps "$q") " == *" $p "* ]] && die "$p is needed by $q, remove that first"
+      for v in "$p" $(installed_provides "$p"); do
+        [[ " $(installed_deps "$q") " == *" $v "* ]] && die "$p is needed by $q, remove that first"
+      done
     done
   done
   for p in "$@"; do
@@ -815,6 +845,45 @@ cmd_adopt() {
 }
 
 # ready packages from what is already installed: pmo pack <pkg...> | --all
+# pmo makebin llvm: a ready package and the recipe llvm-bin, which downloads it.
+# needs go by the libraries the files really use, without meson, cmake and the like
+cmd_makebin() {
+  (( $# == 1 )) || die "pmo makebin <package>"
+  local p=${1##*/} v f sum d s o out deps="" conf
+  is_installed "$p" || die "$p is not installed"
+  [[ $p != *-bin ]] || die "$p is a -bin package already"
+  recipe_has "$p" build || warn "$p is not compiled here anyway, there is little sense in $p-bin"
+  conf=$PMO_CFLAGS
+  if [[ $conf == *-march=* || $conf == *-mcpu=* || $conf == *-mtune=native* ]]; then
+    warn "CFLAGS in /etc/pmo.conf: $conf"
+    warn "if $p was built with them, it won't start on other processors"
+    confirm "go on?" || { echo "ok, cancelled"; return 0; }
+  fi
+  cmd_pack "$p" || return 1
+  v=$(installed_version "$p"); f=$(pkg_file "$p" "$v") || die "no package for $p"
+  sum=$(file_hash "$f")
+  for d in $(installed_deps "$p"); do
+    case $d in meson|ninja|cmake|pkgconf|bison|flex|gperf|nasm|m4|autoconf|automake|libtool|cython|wheel|setuptools|flit-core|wayland-protocols|xorgproto|xcb-proto|util-macros) ;;
+      *) deps+="$d " ;; esac
+  done
+  # a library nobody listed
+  while IFS= read -r s; do
+    o=$(grep -lE "/$(re_quote "$s")\$" "$PMO_DB"/*/files 2>/dev/null | head -1); [[ -n $o ]] || continue
+    o=${o%/files}; o=${o##*/}
+    [[ $o == "$p" || " $deps" == *" $o "* ]] || deps+="$o "
+  done < <(needed_of < "$PMO_DB/$p/files")
+  out=$PMO_PKGS/$p-bin.pmo
+  {
+    echo "# $p, already built: the file is made by pmo makebin from the recipe $p"
+    printf 'name=%s-bin\nversion=%s\nurl=%s/%s\nsha256=%s\nprovides=%s\ndeps=(%s)\n\npackage() {\n' "$p" "$v" "$PMO_RELEASES" "$(basename "$f")" "$sum" "$p" "${deps% }"
+    printf '  rm -rf .PMO\n  cp -a . "$PKGDIR"\n}\n'
+    sed -n '/^post_install[[:space:]]*()/,/^}/p' "$PMO_DB/$p/recipe"
+  } > "$out" || return 1
+  echo; cat "$out"; echo
+  (( $(stat -c %s "$f") < 2000000000 )) || warn "the file is bigger than 2 GB, github won't take it"
+  msg "1. upload to the release ${PMO_RELEASES##*/} on github: $f ($(du -h "$f" | cut -f1))"
+  msg "2. put the recipe into the repository: $out"
+}
 cmd_pack() {
   local -a pkgs=("${@##*/}"); local p v f d m list n=0 bad=0 left
   if [[ ${1:-} == --all ]]; then
@@ -1032,7 +1101,8 @@ cmd_info() {
   fi
   for d in "$PMO_DB"/*/; do
     [[ -d $d ]] || continue
-    q=$(basename "$d"); [[ " $(installed_deps "$q") " == *" $p "* ]] && u+="$q "
+    q=$(basename "$d")
+    for v in "$p" $(installed_provides "$p"); do [[ " $(installed_deps "$q") " == *" $v "* ]] && u+="$q "; done
   done
   echo "  needed by:   ${u:-nobody}"
 }
@@ -1525,6 +1595,7 @@ pmo $PMO_VERSION — put me on 🔥
   pmo repo [add|remove|list] more recipe repositories, for example pmo-extra
   pmo check [pkg...]         compare the recipes with the newest releases of the programs
   pmo pack <pkg...|--all>    save installed packages as ready ones, to install without building
+  pmo makebin <pkg>          make <pkg>-bin: a file for github releases and a recipe that downloads it
   pmo adopt <pkg|--all>      take over packages you built by hand from the book
   pmo track [-n name] [-v version] -- <cmd>
                              run an install command (e.g. make install) and
@@ -1575,12 +1646,13 @@ set -- "${args[@]+"${args[@]}"}"
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  install|i|remove|rm|adopt|track|update|upgrade|up|rebuild|pack) lock; recover ;;
+  install|i|remove|rm|adopt|track|update|upgrade|up|rebuild|pack|makebin) lock; recover ;;
 esac
 case $cmd in
   install|i) cmd_install "$@" ;;
   remove|rm) cmd_remove "$@" ;;
   pack)      cmd_pack "$@" ;;
+  makebin)   cmd_makebin "$@" ;;
   adopt)     cmd_adopt "$@" ;;
   track)     cmd_track "$@" ;;
   hook)      cmd_hook ;;
