@@ -1,0 +1,9 @@
+NAME="PMO Linux"
+PRETTY_NAME="PMO Linux"
+ID=pmo
+ID_LIKE=lfs
+BUILD_ID=rolling
+ANSI_COLOR="1;36"
+HOME_URL="https://github.com/bezdari-txt/pmo"
+BUG_REPORT_URL="https://github.com/bezdari-txt/pmo/issues"
+LOGO=pmo

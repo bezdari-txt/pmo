@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """packs src/pmo and pmo-install into files/ and writes the checksums into their recipes.
-run it after changing src/pmo, src/PMO.md, src/pmo-boot or pmo-install:   python3 release.py
-the version is taken from PMO_VERSION in src/pmo and VERSION in pmo-install: raise it first."""
+run it after changing anything in src/ or pmo-install:   python3 release.py
+the version is taken from PMO_VERSION in src/pmo and VERSION in pmo-install, and RELEASE below
+for src/release (os-release and the logo): raise it first."""
+RELEASE = '3'
 import gzip, hashlib, io, pathlib, re, tarfile
 root = pathlib.Path(__file__).resolve().parent
 def pack(name, version, files, recipe):
@@ -22,3 +24,4 @@ def pack(name, version, files, recipe):
 def ver(f, key): return re.search(rf'^{key}=([0-9.]+)', (root / f).read_text(), re.M)[1]
 pack('pmo', ver('src/pmo', 'PMO_VERSION'), [('src/pmo', 0o755), ('src/PMO.md', 0o644)], 'sys-apps/pmo.pmo')
 pack('pmo-install', ver('pmo-install', 'VERSION'), [('pmo-install', 0o755), ('src/pmo-boot', 0o755)], 'sys-apps/pmo-install.pmo')
+pack('pmo-release', RELEASE, [('src/release/os-release', 0o644), ('src/release/logo.txt', 0o644)], 'sys-apps/pmo-release.pmo')

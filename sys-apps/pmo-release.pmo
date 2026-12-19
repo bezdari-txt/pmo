@@ -1,8 +1,8 @@
 # who we are: /etc/os-release and the logo. programs keep their own default look
 name=pmo-release
-version=2
-url=file:///var/db/pmo/recipes/files/pmo-release-2.tar.gz
-sha256=05dcb6e18000e27337829e9cdd71a4096d5fc8fd195d5ace0c7c984fb1b9ffc8
+version=3
+url=file:///var/db/pmo/recipes/files/pmo-release-3.tar.gz
+sha256=0cca7b2e9c001468e7aebbd8072fcaa7ec3c8d54665d424a563abe2ba97a7655
 deps=()
 
 package() {
