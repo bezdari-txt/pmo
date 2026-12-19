@@ -593,6 +593,9 @@ EOF
   if [[ -n $ROOT_HASH ]]; then
     in_chroot /usr/sbin/chpasswd -e <<< "root:$ROOT_HASH" >> "$log" 2>&1 || fail "$log" "root password"
   fi
+  # a clean login screen: no "No mail.", no computer name before "login:"
+  sed -i 's/^MAIL_CHECK_ENAB.*/MAIL_CHECK_ENAB\t\tno/' "$f/login.defs"
+  sed -i 's/^#*agetty_options=.*/agetty_options="--nohostname"/' "$f/conf.d/agetty"
   # no logind here, so the login shell makes the directory wayland programs need
   mkdir -p "$f/skel"
   cat > "$f/skel/.bash_profile" << "EOF"
