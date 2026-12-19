@@ -20,7 +20,8 @@ Hyprland, kitty, fish and the rest are in a separate repository:
     pmo repo add https://github.com/bezdari-txt/pmo-extra
     pmo install hyprland kitty
 
-Something that is in neither: `pmo new <link>` drafts a recipe.
+Something that is in neither: `pmo import crux <name>` takes a port from [CRUX](https://crux.nu),
+`pmo new <link>` drafts a recipe from a source archive.
 
 ## What is where
 

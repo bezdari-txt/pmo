@@ -123,11 +123,11 @@ Variables:
 | `name`     | yes      | package name, equals the file name without `.pmo` |
 | `category` | yes*     | category, equals the folder name (*informational, the folder is what counts) |
 | `version`  | yes      | version string; `pmo update` rebuilds when it differs from the installed one |
-| `url`      | yes      | source tarball URL (`https://`, `http://` or `file://`) |
+| `url`      | yes*     | source tarball URL (`https://`, `http://` or `file://`) |
 | `sha256`   | no       | checksum of the tarball, preferred |
 | `md5`      | no       | checksum used when `sha256` is empty (the LFS book only publishes md5) |
 | `deps`     | no       | bash array of package names that must be installed first |
-| `extra`    | no       | bash array of `"url md5"` strings: patches and other extra downloads |
+| `extra`    | no       | bash array of `"url checksum [new name]"` strings: patches and other extra files. md5 or sha256. A path without `://` is a file next to the recipe |
 | `danger`   | no       | `1` = core/toolchain package, pmo asks twice before installing to the real root |
 
 If both `sha256` and `md5` are empty pmo prints the file's sha256 and asks whether to continue.
@@ -145,7 +145,7 @@ Functions, called in this order **in one shell** (so `cd build` in `build()` is 
 | `watch`          | no       | where `pmo check` looks instead of `url`: a git repository or a page with files | — |
 | `hold`           | no       | `hold=7`: `pmo check` reports only versions 7 and 7.* | — |
 
-Available in functions: `$PKGDIR` (staging dir), `$MAKEFLAGS`.
+Available in functions: `$PKGDIR` (staging dir), `$SRCDIR` (where everything is unpacked), `$MAKEFLAGS`.
 All functions except `post_install` run under `set -e`.
 
 Extra files from `extra=()` are placed **next to** the unpacked source directory,
@@ -161,6 +161,24 @@ so `cp foo "$PKGDIR"/usr/lib` works; empty dirs are pruned after `package()`.
 build system (meson, cmake, configure, cargo, python, make), computes the sha256, guesses the
 dependencies by `.pc` files and writes a draft to `PMO_RECIPES/local/`. It runs no code from the archive.
 A draft is a starting point: check the dependencies and options before installing.
+
+### 4.2.2 Ports from CRUX
+
+`pmo import crux <port>` takes a port from https://crux.nu/ports (opt, xorg, contrib; another collection
+as `core/<port>`) and writes a recipe to `PMO_RECIPES/local/`; patches go to `local/files/<port>/`.
+It offers to do the same with the dependencies that have no recipe here. `pmo import crux update`
+takes the new versions of everything imported before and keeps the old recipes as `.pmo.old`.
+
+- nothing from a port is executed during the import. A port whose header does more than assign
+  variables is refused, and so is one without checksums or with a wrong one
+- the build commands are not rewritten: `crux_run` runs them the way `pkgmk` does (`$SRC`, `$PKG`, `$JOBS`,
+  `prt-get isinst`)
+- names are translated where they differ (`xorg-libx11` is `libx11` here)
+- services (`/etc/rc.d`) are left out: CRUX has another init, write a script for OpenRC
+- `PMO_CRUX=https://crux.nu/ports/crux-3.8` is the place to change when a new CRUX comes out
+- ports are GPLv3. Keep the header of the recipe if you publish it
+
+Like with any draft, read the recipe before installing: it runs as root.
 
 ### 4.3 Example
 

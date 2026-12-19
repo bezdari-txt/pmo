@@ -328,6 +328,79 @@ check "check: versions like 10.6p2" 'grep -qE "10\.7p1" "$T/out"'
 check "check: hold keeps the branch" '! grep -q "lk-hold.*->" "$T/out" && grep -q "5 of 6" "$T/out"'
 kill $web; rm -f "$PMO_RECIPES"/t/lk-*.pmo
 
+echo "ports from CRUX (0.12.0)"
+C=$T/crux; mkdir -p "$C"/opt/{cx,cx-evil,cx-bad,cx-loop} "$C"/xorg/xorg-cxlib "$C"/contrib/cx-dep "$C"/opt/cx-tool "$T"/src/{cxdata-5,cx-dep-2}
+pkg cx 1.2.3 'all:\n\techo "$(CFLAGS)" > h\ninstall:\n\tinstall -Dm644 h $(DESTDIR)/usr/share/cx/h\n'
+pkg cx-dep 2 'all:\ninstall:\n\tinstall -Dm644 Makefile $(DESTDIR)/usr/share/cx-dep\n'
+echo data > "$T/src/cxdata-5/d"; tar -czf "$T/cxdata-5.tar.gz" -C "$T/src" cxdata-5
+mv "$T"/cx-1.2.3.tar.gz "$T"/cx-dep-2.tar.gz "$T"/cxdata-5.tar.gz "$C"; echo single > "$C/one.txt"
+cat > "$C/opt/cx/Pkgfile" <<'X'
+# Description: A test port
+# URL:         http://example.org
+# Maintainer:  Nobody
+# Depends on:  xorg-cxlib, cx-dep libhi
+# Optional:    cx-opt
+
+name=cx
+version=1.2.3
+release=2
+_short=${version%.*}
+source=(http://127.0.0.1:18766/$name-$version.tar.gz
+  http://127.0.0.1:18766/{cxdata-5.tar.gz,one.txt}   # two more
+  cx.patch)
+renames=(SKIP SKIP two.txt SKIP)
+
+helper() {
+  echo "$1" > $PKG/usr/share/cx/helper
+}
+
+build () {
+  cd $name-$version
+  make -j ${JOBS:-1} CFLAGS="$CFLAGS"
+  make DESTDIR=$PKG install
+  helper $_short
+  cat $SRC/cxdata-5/d $SRC/two.txt $SRC/cx.patch > $PKG/usr/share/cx/all
+  prt-get isinst xorg-cxlib && touch $PKG/usr/share/cx/has-lib
+  ! prt-get isinst cx-nothing || touch $PKG/usr/share/cx/wrong
+  install -D /dev/null $PKG/etc/rc.d/cx
+}
+X
+echo patched > "$C/opt/cx/cx.patch"; echo "read me" > "$C/opt/cx/README"
+printf '#!/bin/sh\ntouch /nonexistent/x\n' > "$C/opt/cx/post-install"
+cat > "$C/contrib/cx-dep/Pkgfile" <<'X'
+# Depends on: cx
+name=cx-dep
+version=2
+release=1
+source=(http://127.0.0.1:18766/$name-$version.tar.gz)
+build() { cd $name-$version; make DESTDIR=$PKG install; }
+X
+sed 's/^# Depends.*//; s/cx-dep/cx-loop/' "$C/contrib/cx-dep/Pkgfile" > "$C/opt/cx-loop/Pkgfile"
+printf 'name=xorg-cxlib\nversion=1\nrelease=1\nsource=()\nbuild() {\n  echo lib > $PKG/usr/share/cxlib\n}\n' > "$C/xorg/xorg-cxlib/Pkgfile"
+printf 'name=cx-evil\nversion=1$(touch %s/hacked2)\nrelease=1\nsource=()\nbuild() { :; }\n' "$T" > "$C/opt/cx-evil/Pkgfile"
+printf 'name=cx-bad\nversion=1 touch %s/hacked2\nrelease=1\nsource=()\nbuild() { :; }\n' "$T" > "$C/opt/cx-bad/Pkgfile"
+crux_sign() { ( cd "$C/$1" && for f in Pkgfile ${2:-}; do s=$f; [[ -f $s ]] || s=$C/$f; [[ $f == two.txt ]] && s=$C/one.txt; echo "SHA256 ($f) = $(sha256sum < "$s" | cut -d' ' -f1)"; done ) > "$C/$1/.signature"; }
+crux_sign opt/cx "cx-1.2.3.tar.gz cxdata-5.tar.gz two.txt cx.patch"; crux_sign contrib/cx-dep cx-dep-2.tar.gz; crux_sign xorg/xorg-cxlib; crux_sign opt/cx-loop
+( cd "$C" && exec python3 -m http.server 18766 --bind 127.0.0.1 ) > /dev/null 2>&1 & web=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -fs http://127.0.0.1:18766/ > /dev/null && break; sleep 0.3; done
+export PMO_CRUX=http://127.0.0.1:18766
+sed -i 's/^# Depends on: cx$//' "$C/contrib/cx-dep/Pkgfile"; crux_sign contrib/cx-dep cx-dep-2.tar.gz
+"$PMO" -y import crux cx > "$T/out" 2>&1
+check "import: the port and what it needs become recipes" '[[ -f $PMO_RECIPES/local/cx.pmo && -f $PMO_RECIPES/local/cx-dep.pmo && -f $PMO_RECIPES/local/xorg-cxlib.pmo ]] && "$PMO" show cx | grep -q "^deps=(xorg-cxlib cx-dep libhi)"'
+"$PMO" -y install cx > "$T/out" 2>&1
+check "import: it builds like in CRUX" '[[ $(cat "$PMO_ROOT/usr/share/cx/helper") == 1.2 && -n $(cat "$PMO_ROOT/usr/share/cx/h") && $(tr "\n" " " < "$PMO_ROOT/usr/share/cx/all") == "data single patched " ]]'
+check "import: prt-get isinst knows our packages" '[[ -e $PMO_ROOT/usr/share/cx/has-lib && ! -e $PMO_ROOT/usr/share/cx/wrong ]]'
+check "import: services of CRUX stay out" '[[ ! -e $PMO_ROOT/etc/rc.d ]] && grep -q "OpenRC" "$PMO_RECIPES/local/cx.pmo"'
+"$PMO" -y import crux cx-evil cx-bad > "$T/out" 2>&1
+check "import: a port with commands in its head is refused and not run" '[[ ! -e $T/hacked2 && ! -e $PMO_RECIPES/local/cx-evil.pmo && ! -e $PMO_RECIPES/local/cx-bad.pmo ]]'
+check "import: no checksum, no recipe" '! "$PMO" -y import crux cx-loop > "$T/out" 2>&1 && [[ ! -e $PMO_RECIPES/local/cx-loop.pmo ]]'
+check "import: a recipe of ours is not replaced" '! "$PMO" -y import crux libhi > "$T/out" 2>&1 && grep -q "already a recipe" "$T/out"'
+sed -i 's/^release=2/release=3/' "$C/opt/cx/Pkgfile"; "$PMO" -y import crux update > "$T/out" 2>&1
+check "import: a changed port with an old signature is refused" 'grep -q "match its checksum" "$T/out" && grep -q "1.2.3-2" "$PMO_RECIPES/local/cx.pmo"'
+crux_sign opt/cx "cx-1.2.3.tar.gz cxdata-5.tar.gz two.txt cx.patch"; "$PMO" -y import crux update > "$T/out" 2>&1
+check "import: update takes new versions and keeps the old recipe" 'grep -q "1.2.3-3" "$PMO_RECIPES/local/cx.pmo" && grep -q "1.2.3-2" "$PMO_RECIPES/local/cx.pmo.old"'
+kill $web; unset PMO_CRUX
+
 cd /
 rm -rf "$T"
 echo

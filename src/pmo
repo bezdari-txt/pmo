@@ -6,7 +6,7 @@
 set -uo pipefail
 umask 022   # a stricter umask would leak into / and /usr through the merge
 
-PMO_VERSION=0.11.0
+PMO_VERSION=0.12.0
 
 # ---------- settings (override with environment variables) ----------
 PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
@@ -139,7 +139,7 @@ resolve() {
     done) return 0 ;;
     tmp)  die "dependency cycle at '$p'" ;;
   esac
-  recipe_exists "$p" || die "no recipe for '$p'"
+  recipe_exists "$p" || die "no recipe for '$p'. it may be in CRUX: pmo import crux $p"
   _mark[$p]=tmp
   for d in $(recipe_var "$p" deps); do resolve "$d"; done
   _mark[$p]=done
@@ -162,6 +162,8 @@ fetch_url() {
   if [[ -f $file ]] && sum_ok "$file" "$md5" "$sha"; then echo "$file"; return 0; fi
   mkdir -p "$PMO_CACHE/$who"
   file="$PMO_CACHE/$who/${url##*/}"
+  # a file left by another version of the recipe under the same name is not ours
+  if [[ -f $file && -n $sha$md5 ]] && ! sum_ok "$file" "$md5" "$sha"; then rm -f "${file:?}"; fi
   if [[ ! -f $file ]]; then
     msg "fetching $url" >&2
     if [[ $url == file://* ]]; then
@@ -189,16 +191,19 @@ fetch() {
   fetch_url "$(recipe_var "$1" url)" "$(recipe_var "$1" md5)" "$(recipe_var "$1" sha256)" "$1"
 }
 
-# extra recipe files (patches etc.): extra=("url md5" ...)
+# extra recipe files (patches etc.): extra=("url checksum [new name]" ...), md5 or sha256.
+# a path without :// is a file lying next to the recipe
 fetch_extra() {
-  local p=$1 dest=$2 u m f
+  local p=$1 dest=$2 u m f to md sh
   local -a lines; mapfile -t lines < <(recipe_var "$p" extra)
   for f in "${lines[@]}"; do
     [[ -n $f ]] || continue
-    read -r u m <<< "$f"
-    [[ -n $m ]] || { warn "$p: extra file $u has no md5"; return 1; }
-    f=$(fetch_url "$u" "$m" "" "$p") || return 1
-    cp "$f" "$dest/" || return 1
+    read -r u m to <<< "$f"
+    [[ -n $m ]] || { warn "$p: extra file $u has no checksum"; return 1; }
+    [[ $u == *://* ]] || u="file://$(dirname "$(recipe_file "$p")")/$u"
+    md=$m sh=""; if (( ${#m} == 64 )); then md="" sh=$m; fi
+    f=$(fetch_url "$u" "$md" "$sh" "$p") || return 1
+    to=${to:-${u##*/}}; cp "$f" "$dest/${to##*/}" || return 1
   done
 }
 
@@ -427,12 +432,17 @@ build_one() {
 
 # the two halves of build_one, they use its variables
 compile() {
-  src=$(fetch "$p") || { echo "download/verification failed" >> "$log"; return 1; }
+  src=""   # a recipe without url= has nothing to unpack
+  if [[ -n $(recipe_var "$p" url) ]]; then
+    src=$(fetch "$p") || { echo "download/verification failed" >> "$log"; return 1; }
+  fi
 
   rm -rf "$work"; mkdir -p "$work/src" "$pkgdir"
 
   msg "unpacking $p"
   case $src in
+    "") ;;
+    *.zip) bsdtar -xf "$src" -C "$work/src" >> "$log" 2>&1 || return 1 ;;
     *.ttf|*.otf|*.ttc|*.sh|*.py|*.AppImage) cp "$src" "$work/src/" ;;      # a single file, not an archive
     *) tar -xf "$src" -C "$work/src" >> "$log" 2>&1 || return 1 ;;
   esac
@@ -462,8 +472,10 @@ compile() {
   local -a flags=()
   # the toolchain chooses its flags itself, others can break it
   if [[ -n $PMO_CFLAGS && $(recipe_var "$p" danger) != 1 ]]; then flags=(CFLAGS="$PMO_CFLAGS" CXXFLAGS="$PMO_CFLAGS"); fi
-  env "${flags[@]}" PKGDIR="$pkgdir" MAKEFLAGS="-j$PMO_JOBS" PMO_TEST="$PMO_TEST" bash -c '
+  env "${flags[@]}" PKGDIR="$pkgdir" SRCDIR="$work/src" MAKEFLAGS="-j$PMO_JOBS" PMO_TEST="$PMO_TEST" \
+    PMO_JOBS="$PMO_JOBS" PMO_DB="$PMO_DB" CRUX_RUN="$(declare -f crux_names)$CRUX_RUN" bash -c '
     set -e
+    eval "$CRUX_RUN"; unset CRUX_RUN
     deps=()
     source "$1"
     cd "$2"
@@ -1114,6 +1126,236 @@ cmd_new() {
   if [[ $out == "$PMO_RECIPES"/* ]]; then msg "look it over, then: pmo install $name"; else msg "to install, as root: mkdir -p $PMO_RECIPES/local; cp $name.pmo $PMO_RECIPES/local/"; fi
 }
 
+# ---------- ports from CRUX ----------
+# pmo import crux <port> turns a port into a recipe in local/. the build commands stay as they
+# are, pmo runs them the way pkgmk does (crux_run). nothing from the port is executed here.
+PMO_CRUX="${PMO_CRUX:-https://crux.nu/ports/crux-3.8}"     # where the ports are
+
+# our names for a CRUX package, the most likely first
+crux_names() {
+  case $1 in
+    python3) echo python ;; sqlite3) echo sqlite ;; pcre2) echo pcre ;; mesa3d) echo mesa ;; eudev) echo udev ;;
+    pkg-config) echo pkgconf ;; wpa_supplicant) echo wpa-supplicant ;; clang|compiler-rt) echo llvm ;;
+    python3-jinja) echo jinja2 ;;
+    python3-cython|python3-mako|python3-markupsafe|python3-jinja2|python3-packaging|python3-setuptools|python3-wheel|python3-pyyaml|python3-flit-core) echo "${1#python3-}" ;;
+    xorg-*) echo "${1#xorg-}" ;;
+  esac
+  echo "$1"
+}
+crux_ours() { local n; for n in $(crux_names "$1"); do recipe_exists "$n" && { echo "$n"; return 0; }; done; return 1; }
+
+# the head of a Pkgfile (variables above the first function) is a piece of bash. only plain
+# assignments are let through, anything that could run a command is refused
+crux_head() {   # <Pkgfile>: prints name, version, release, then "source<tab>new name" lines
+  local code
+  code=$(awk '
+    /^[A-Za-z_][A-Za-z0-9_-]*[ \t]*\(\)/ { exit }
+    { line = $0; sub(/^[ \t]*#.*/, "", line); sub(/[ \t]+#.*/, "", line); sub(/\\$/, "", line); sub(/[ \t]+$/, "", line) }
+    line == "" { next }
+    line ~ /\$\(|`|@[A-Za-z]?}/ { exit 1 }
+    {
+      bare = line; gsub(/"[^"]*"|\047[^\047]*\047/, "x", bare)
+      if (!arr) {
+        if (bare ~ /^[A-Za-z_][A-Za-z0-9_]*=\(/) { sub(/^[^(]*\(/, "", bare); arr = 1 }
+        else if (bare !~ /^[A-Za-z_][A-Za-z0-9_]*=[^ \t;|&<>()"\047]*$/) exit 1
+      }
+      if (arr) { if (sub(/\)$/, "", bare)) arr = 0; if (bare ~ /[;|&<>()"\047]/) exit 1 }
+      print line
+    }' "$1") || return 1
+  env -i bash --norc --noprofile -c 'set -f; eval "$1"
+    printf "%s\n" "$name" "$version" "${release:-1}"
+    for i in "${!source[@]}"; do r=${renames[i]:-}; [[ $r == SKIP ]] && r=; printf "%s\t%s\n" "${source[i]}" "$r"; done' crux-head "$code" 2>/dev/null
+}
+# a checksum from .signature ("SHA256 (file) = sum") or .md5sum ("sum  file")
+crux_sum() { awk -v f="$2" '$1 == "SHA256" && $2 == "(" f ")" {print $4; exit} $2 == f && $1 ~ /^[0-9a-f]+$/ {print $1; exit}' "$1"; }
+
+declare -A _crux_seen=()
+_crux_ready=()
+_crux_lack=""
+crux_import() {   # <port or collection/port> [yes = don't ask about dependencies]
+  local t ret=0
+  [[ ${1##*/} =~ ^[A-Za-z0-9][A-Za-z0-9+_.-]*$ ]] || { warn "strange port name '$1'"; return 1; }
+  [[ -z ${_crux_seen[${1##*/}]:-} ]] || return 0
+  _crux_seen[${1##*/}]=1
+  t=$(mktemp -d /tmp/pmo-crux.XXXXXX) || return 1
+  crux_take "$1" "${2:-}" "$t" || ret=1
+  rm -rf "${t:?}"
+  return $ret
+}
+crux_take() {
+  local port=${1##*/} again=$2 t=$3 col="" c d f ver rel n i src to sum x y out text desc page need="" opt="" lack="" service="" url="" usum=""
+  local -a head deps=() extra=()
+  for c in $(if [[ $1 == */* ]]; then echo "${1%%/*}"; else echo opt xorg contrib; fi); do
+    x=$(curl -sSL -m 60 --retry 2 -o "$t/Pkgfile" -w '%{http_code}' "$PMO_CRUX/$c/$port/Pkgfile" 2> "$t/err")
+    case $x in 200) col=$c; break ;; 404) ;; *) warn "can't reach $PMO_CRUX (answer $x) $(head -1 "$t/err")"; return 1 ;; esac
+  done
+  [[ -n $col ]] || { warn "there is no port '$1' in CRUX"; return 1; }
+  page=$PMO_CRUX/$col/$port
+  mapfile -t head < <(crux_head "$t/Pkgfile")
+  if (( ${#head[@]} < 3 )) || [[ ${head[0]} != "$port" || ! ${head[1]} =~ ^[0-9A-Za-z][0-9A-Za-z._+~-]*$ ]]; then
+    warn "$port: can't read this port without running it, look at it yourself: $page/Pkgfile"; return 1
+  fi
+  ver=${head[1]} rel=${head[2]}
+  curl -fsSL -m 60 "$page/.signature" -o "$t/sig" 2>/dev/null || curl -fsSL -m 60 "$page/.md5sum" -o "$t/sig" 2>/dev/null || : > "$t/sig"
+  x=$(crux_sum "$t/sig" Pkgfile)
+  [[ -z $x || $x == "$(file_hash "$t/Pkgfile")" ]] || { warn "$port: the Pkgfile doesn't match its checksum, not taking it"; return 1; }
+
+  out=$PMO_RECIPES/local; mkdir -p "$out" "$t/files" 2>/dev/null
+  [[ -w $out ]] || { warn "no rights to write recipes. become root first: su -"; return 1; }
+  for (( i = 3; i < ${#head[@]}; i++ )); do
+    IFS=$'\t' read -r src to <<< "${head[i]}"
+    [[ -n $src ]] || continue
+    f=${to:-${src##*/}}; sum=$(crux_sum "$t/sig" "$f")
+    [[ $f =~ ^[A-Za-z0-9_][A-Za-z0-9._+@~%=,:-]*$ ]] || { warn "$port: strange file name '$f'"; return 1; }
+    case $src in
+      http://*|https://*|ftp://*)
+        [[ $src != *[[:space:]\"\'\\\$\`]* ]] || { warn "$port: strange link '$src'"; return 1; }
+        [[ -n $sum ]] || { warn "$port: CRUX has no checksum for $f, not taking it"; return 1; }
+        if [[ -z $url && $f =~ \.(t[gx]z|tbz2|tar\.[a-z0-9]+|zip)$ ]]; then url=$src usum=$sum; else extra+=("$src $sum${to:+ $to}"); fi ;;
+      *://*) warn "$port: $f has to be downloaded by hand, pmo can't take this port"; return 1 ;;
+      */*) warn "$port: strange file '$src'"; return 1 ;;
+      *)
+        curl -fsSL -m 60 --retry 2 -o "$t/files/$f" "$page/$f" || { warn "$port: can't download $f"; return 1; }
+        x=$(file_hash "$t/files/$f")
+        [[ -z $sum || $sum == "$x" || $sum == "$(md5sum < "$t/files/$f" | cut -d' ' -f1)" ]] || { warn "$port: $f doesn't match its checksum"; return 1; }
+        extra+=("files/$port/$f $x") ;;
+    esac
+  done
+
+  # "# Depends on: a b" or "a, b"
+  n=$(sed -nE 's/^#[[:space:]]*Depends on:[[:space:]]*//Ip' "$t/Pkgfile" | tr ',\r\n' '   ')
+  for d in $n; do
+    [[ $d =~ ^[A-Za-z0-9][A-Za-z0-9+_.-]*$ ]] || continue
+    if x=$(crux_ours "$d"); then y=$x; else y=$d; need+="$d "; fi
+    [[ " ${deps[*]-} " == *" $y "* ]] || deps+=("$y")
+  done
+  [[ $url != *.zip && " ${extra[*]-}" != *.zip\ * ]] || deps+=(libarchive)
+  if (( ! ${#deps[@]} )) && recipe_exists glibc; then deps=(glibc); fi
+  opt=$(sed -nE 's/^#[[:space:]]*(Optional|Nice to have):[[:space:]]*//Ip' "$t/Pkgfile" | tr ',\r\n' '   ')
+  desc=$(sed -nE 's/^#[[:space:]]*Description:[[:space:]]*//Ip' "$t/Pkgfile" | head -1 | tr -d '\r')
+
+  # the functions and the helper variables stay, only build() gets another name
+  text=$(awk '!on && /^[A-Za-z_][A-Za-z0-9_-]*[ \t]*\(\)/ { on = 1 }
+              !on && /^[A-Za-z_][A-Za-z0-9_]*=/ { k = $0; sub(/=.*/, "", k); skip = (k ~ /^(name|version|release|source|renames)$/) }
+              !on { if (!skip && $0 !~ /^#/ && $0 !~ /^[ \t]*$/) print; next }
+              { sub(/^build[ \t]*\(\)/, "crux_build()"); print }' "$t/Pkgfile")
+  grep -q '^crux_build()' <<< "$text" || { warn "$port: no build() in this port"; return 1; }
+  for f in pre-install post-install files/README; do
+    curl -fsSL -m 60 "$page/${f##*/}" -o "$t/$f.part" 2>/dev/null && mv "$t/$f.part" "$t/$f"
+  done
+  find "$t" -name '*.part' -delete
+  grep -q 'etc/rc\.d' "$t/Pkgfile" && service=1
+
+  if [[ -f $out/$port.pmo ]]; then cp -p "$out/$port.pmo" "$out/$port.pmo.old"; fi
+  if [[ -n $(ls -A "$t/files") ]]; then mkdir -p "$out/files/$port"; cp "$t/files"/* "$out/files/$port/" || return 1; fi
+  {
+    [[ -z $desc ]] || echo "# $desc"
+    echo "# from CRUX: $page (by the CRUX team, GPLv3)"
+    echo "# crux=$col/$port $ver-$rel"
+    [[ -z ${opt// /} ]] || echo "# can also use: $opt"
+    [[ -z $service ]] || echo "# its service is for the init of CRUX and is left out, OpenRC needs its own in /etc/init.d"
+    printf 'name=%s\nversion=%s\n' "$port" "$ver"
+    if [[ -n $url ]]; then
+      x=md5; (( ${#usum} == 64 )) && x=sha256
+      printf 'url=%s\n%s=%s\n' "${url//"$ver"/\$version}" "$x" "$usum"
+    fi
+    if (( ${#extra[@]} )); then echo 'extra=('; printf '  "%s"\n' "${extra[@]}"; echo ')'; fi
+    printf 'deps=(%s)\n\n%s\n\npackage() { crux_run; }\n' "${deps[*]-}" "$text"
+    if [[ -f $t/pre-install || -f $t/post-install ]]; then
+      echo 'post_install() {'
+      for f in pre-install post-install; do
+        if [[ -f $t/$f ]]; then echo "  ( # $f of the port"; grep -v '^#!' "$t/$f"; echo '  ) || true'; fi
+      done
+      echo '}'
+    fi
+  } > "$t/recipe"
+  bash -n "$t/recipe" 2>/dev/null || { warn "$port: the recipe came out broken, not saving it. the port: $page/Pkgfile"; return 1; }
+  cat "$t/recipe" > "$out/$port.pmo" || return 1
+  msg "$col/$port $ver -> $out/$port.pmo"
+  [[ -z $service ]] || warn "$port: its service is for the init of CRUX, write one for OpenRC"
+  [[ ! -f $out/files/$port/README ]] || msg "$port has notes: $out/files/$port/README"
+  _crux_ready+=("$port")
+
+  for d in $need; do crux_ours "$d" > /dev/null || lack+="$d "; done
+  if [[ -n $lack ]]; then
+    if [[ $again == yes ]] || confirm "$port also needs: ${lack% }. take from CRUX too, with everything they need?"; then
+      for d in $lack; do crux_import "$d" yes || _crux_lack+="$d "; done
+    else _crux_lack+=$lack; fi
+  fi
+  return 0
+}
+
+cmd_import() {
+  local p f have i col bad=0
+  local -a h
+  [[ ${1:-} == crux ]] || die "pmo import crux <port...> | pmo import crux update"
+  shift
+  (( $# )) || die "pmo import crux <port...>, the list is here: $PMO_CRUX/opt/"
+  if [[ $1 == update ]]; then
+    for f in "$PMO_RECIPES"/local/*.pmo; do
+      [[ -f $f ]] || continue
+      read -r col have < <(sed -nE 's/^# crux=([^ ]+ [^ ]+)$/\1/p' "$f") || continue
+      mapfile -t h < <(crux_head <(curl -fsSL -m 60 "$PMO_CRUX/$col/Pkgfile" 2>/dev/null))
+      if (( ${#h[@]} < 3 )) || [[ -z ${h[1]} ]]; then warn "$col: can't read the port"; bad=1
+      elif [[ ${h[1]}-${h[2]} == "$have" ]]; then echo "  $col $have"
+      else echo "  $col $have -> ${h[1]}-${h[2]}"; crux_import "$col" || bad=1; fi
+    done
+    [[ -z $_crux_lack ]] || warn "still no recipes for: $_crux_lack"
+    if (( ${#_crux_ready[@]} )); then msg "the old ones are next to them as .pmo.old. read the new ones, then: pmo update"; fi
+    return $bad
+  fi
+  for p in "$@"; do
+    if f=$(crux_ours "${p##*/}"); then
+      f=$(recipe_file "$f")
+      if ! grep -q '^# crux=' "$f"; then warn "there is already a recipe for ${p##*/}: $f"; bad=1; continue; fi
+      confirm "${p##*/} was imported before. take it again?" || continue
+    fi
+    crux_import "$p" || bad=1
+  done
+  (( ${#_crux_ready[@]} )) || return $bad
+  echo
+  [[ -z $_crux_lack ]] || warn "no recipes for: $_crux_lack(write them with pmo new, or take them out of deps=() if they are optional)"
+  msg "this code will run as root, so read it first: pmo show ${_crux_ready[0]}"
+  msg "then: pmo install ${_crux_ready[0]}"
+  return $bad
+}
+
+# runs the build() of a port the way pkgmk of CRUX does. this text goes into the build shell
+CRUX_RUN='
+crux_run() {
+  local f
+  export PKG=$PKGDIR SRC=$SRCDIR JOBS=$PMO_JOBS PKGMK_SOURCE_DIR=$SRCDIR
+  export CFLAGS="${CFLAGS:--O2 -pipe}"
+  export CXXFLAGS="${CXXFLAGS:-$CFLAGS}"
+  cd "$SRC"
+  for f in *; do
+    [[ -f $f ]] || continue
+    case $f in
+      *.sig|*.asc|*.sign) ;;
+      *.tar|*.tar.*|*.tgz|*.txz|*.tbz2) tar --no-same-owner -xf "$f" ;;
+      *.zip|*.7z|*.rpm) bsdtar -xf "$f" ;;
+    esac
+  done
+  crux_build
+  if [[ -d ${PKG:?}/etc/rc.d ]]; then
+    echo "leaving out the CRUX services:"; ls "${PKG:?}/etc/rc.d"
+    rm -r "${PKG:?}/etc/rc.d"
+  fi
+  rm -rf "${PKG:?}/etc/revdep.d"
+}
+prt-get() {
+  local p n ok
+  [[ $1 == isinst ]] || return 1
+  shift
+  for p in "$@"; do
+    ok=1
+    for n in $(crux_names "$p"); do if [[ -d $PMO_DB/$n ]]; then ok=0; fi; done
+    (( ok == 0 )) || return 1
+  done
+}
+pkginfo() { [[ $1 != -i ]] || ls "$PMO_DB"; }
+'
+
 # ---------- is there something newer? ----------
 # where to look is worked out from url=. what a recipe can add:
 #   watch=<link>   look there instead: a git repository or a page with a list of files
@@ -1289,6 +1531,8 @@ pmo $PMO_VERSION — put me on 🔥
                              offer to remember the files it installed
   pmo hook                   print a bash snippet: plain "make install" goes through track
   pmo new <url> [name]       draft a recipe from a source archive or a github project
+  pmo import crux <port>     make a recipe from a port of CRUX, with everything it needs
+                             (pmo import crux update = take the new versions of those)
   pmo search [word]          list available recipes (category/name version)
   pmo list                   installed packages
   pmo info <pkg>             version, size, what it needs and who needs it
@@ -1349,6 +1593,7 @@ case $cmd in
   search|s)  cmd_search "$@" ;;
   repo)      cmd_repo "$@" ;;
   new)       cmd_new "$@" ;;
+  import)    cmd_import "$@" ;;
   show)      cmd_show "$@" ;;
   files)     cmd_files "$@" ;;
   owner)     cmd_owner "$@" ;;

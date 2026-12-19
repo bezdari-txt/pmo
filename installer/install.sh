@@ -564,6 +564,11 @@ else
   export LANG=$LANG_
 fi
 
+for i in /etc/profile.d/*.sh; do
+  [ -r "\$i" ] && . "\$i"
+done
+unset i
+
 # End /etc/profile
 EOF
   # keyboard and font: only if kbd really has them, otherwise login could get strange
