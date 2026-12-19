@@ -1,4 +1,4 @@
-# pmo
+# PMO
 
 **PMO Linux**, a personal distribution built from Linux From Scratch (OpenRC, Limine, btrfs):
 the package manager `pmo`, the installer and the recipes of the base system.
