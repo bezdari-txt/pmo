@@ -67,6 +67,12 @@ Notes:
 - `PMO_RECIPES`, `PMO_CACHE`, `PMO_LOGS`, `PMO_WORK` are **not** under `PMO_ROOT` by default.
   When testing, point all of them into /tmp.
 
+Permanent settings live in `/etc/pmo.conf`, one `NAME=value` per line, read as text:
+
+    JOBS=4
+    CFLAGS="-O2 -pipe"      # not used for core packages (danger=1)
+    PACK=1                  # TEST, PACK and BIN: the same as PMO_TEST, PMO_PACK, PMO_BIN
+
 Other environment variables:
 
 | var              | default                 | meaning |

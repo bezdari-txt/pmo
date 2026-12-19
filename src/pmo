@@ -6,10 +6,19 @@
 set -uo pipefail
 umask 022   # a stricter umask would leak into / and /usr through the merge
 
-PMO_VERSION=0.9.0
+PMO_VERSION=0.10.0
 
 # ---------- settings (override with environment variables) ----------
 PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
+# /etc/pmo.conf: NAME=value lines, read as text. an environment variable with PMO_ in front wins
+if [[ -r ${PMO_ROOT%/}/etc/pmo.conf ]]; then
+  while IFS='=' read -r k v; do
+    k=${k//[[:space:]]/}; v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}
+    if [[ $v == \"*\" && ${#v} -ge 2 ]]; then v=${v:1:${#v}-2}; fi
+    case $k in JOBS|CFLAGS|TEST|PACK|BIN) k=PMO_$k; [[ -n ${!k:-} || -z $v ]] || printf -v "$k" '%s' "$v" ;; esac
+  done < "${PMO_ROOT%/}/etc/pmo.conf"
+fi
+PMO_CFLAGS="${PMO_CFLAGS:-}"                               # for every package except the core ones
 PMO_RECIPES="${PMO_RECIPES:-/var/db/pmo/recipes}"          # recipe directory
 PMO_DB="${PMO_DB:-${PMO_ROOT%/}/var/lib/pmo/installed}"    # installed package database
 PMO_CACHE="${PMO_CACHE:-/var/cache/pmo/sources}"           # downloaded sources
@@ -450,7 +459,10 @@ compile() {
   msg "building $p-$ver ${C_D}(log: $log)${C_0}"
   # a separate bash process on purpose: inside "if build_one" bash ignores set -e,
   # and a failed compile would be installed as if nothing happened
-  PKGDIR="$pkgdir" MAKEFLAGS="-j$PMO_JOBS" PMO_TEST="$PMO_TEST" bash -c '
+  local -a flags=()
+  # the toolchain chooses its flags itself, others can break it
+  if [[ -n $PMO_CFLAGS && $(recipe_var "$p" danger) != 1 ]]; then flags=(CFLAGS="$PMO_CFLAGS" CXXFLAGS="$PMO_CFLAGS"); fi
+  env "${flags[@]}" PKGDIR="$pkgdir" MAKEFLAGS="-j$PMO_JOBS" PMO_TEST="$PMO_TEST" bash -c '
     set -e
     deps=()
     source "$1"
@@ -1191,6 +1203,7 @@ pmo $PMO_VERSION — put me on 🔥
   -y, --yes                  don't ask for confirmation
   -b, --bin                  use ready packages where they match the recipe, build the rest
 
+settings: /etc/pmo.conf, lines JOBS= CFLAGS= TEST= PACK= BIN=
 env: PMO_ROOT PMO_RECIPES PMO_DB PMO_CACHE PMO_LOGS PMO_WORK PMO_JOBS
      PMO_PKGS          where ready packages are (/var/cache/pmo/packages)
      PMO_PACK=1        save a ready package after every build

@@ -300,6 +300,18 @@ check "pmo repo add finds recipes of another repository" '"$PMO" search fromextr
 "$PMO" -y repo remove more > "$T/out" 2>&1
 check "pmo repo remove forgets them" '! "$PMO" search fromextra | grep -q fromextra && [[ -d $G/app-x ]]'
 
+echo "pmo.conf (0.10.0)"
+mkdir -p "$PMO_ROOT/etc"; printf '# comment\nJOBS=3\nCFLAGS="-O2 -pipe"\nBAD=$(touch %s/hacked)\n' "$T" > "$PMO_ROOT/etc/pmo.conf"
+raw cf 1 'build() { echo "$CFLAGS|$MAKEFLAGS" > f; }
+package() { cp f "$PKGDIR/usr/share/cf"; }'
+"$PMO" -y install cf > "$T/out" 2>&1
+check "CFLAGS and JOBS from pmo.conf reach the build" '[[ $(cat "$PMO_ROOT/usr/share/cf") == "-O2 -pipe|-j3" ]]'
+check "nothing in pmo.conf is executed" '[[ ! -e $T/hacked ]]'
+PMO_JOBS=5 "$PMO" -y install cf > "$T/out" 2>&1
+check "the environment wins" '[[ $(cat "$PMO_ROOT/usr/share/cf") == *-j5 ]]'
+echo danger=1 >> "$PMO_RECIPES/t/cf.pmo"; "$PMO" -y install cf > "$T/out" 2>&1
+check "core packages ignore CFLAGS" '[[ $(cat "$PMO_ROOT/usr/share/cf") == "|-j3" ]]'
+
 cd /
 rm -rf "$T"
 echo

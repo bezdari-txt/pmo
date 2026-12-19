@@ -87,104 +87,118 @@ check_host() {
 }
 
 # ---------- questions ----------
-CONF_KEYS="HOSTNAME_ USER_ ROOT_HASH USER_HASH TZ_ LANG_ KEYMAP_ FONT_ ESP_MB SWAP_GB ROOT_GB COMPRESS SPLIT_HOME JOBS TESTS INIT LOADER KERNEL KVER FIRMWARE EXTRA"
+CONF_KEYS="HOSTNAME_ USER_ ROOT_HASH USER_HASH TZ_ LANG_ KEYMAP_ FONT_ ESP_MB SWAP_GB ROOT_GB COMPRESS SPLIT_HOME JOBS TESTS INIT LOADER KERNEL KVER FIRMWARE EXTRA MODE EDITOR_ KEDIT CFLAGS_ PACKAGES SERVICES GROUPS_"
 HOSTNAME_=pmo USER_="" ROOT_HASH="" USER_HASH="" TZ_="" LANG_=en_US.UTF-8 KEYMAP_=us FONT_=""
 ESP_MB=1024 SWAP_GB="" ROOT_GB=0 COMPRESS=1 SPLIT_HOME=1 JOBS=$AUTO_JOBS TESTS=0
 INIT="" LOADER="" KERNEL="" KVER="" FIRMWARE=1 EXTRA=""
+MODE="" EDITOR_=nano KEDIT=0 CFLAGS_="" PACKAGES="doas" SERVICES="dhcpcd" GROUPS_=wheel,audio,video,input
+LOADERS="limine none"
+. "$HERE/ui.sh"
 
-ask() {   # <variable> <question> <default> <regex of a valid answer> <hint when invalid>
-  local _in
-  while :; do
-    read -r -p "  $2${3:+ [$3]}: " _in || die "no answer, nothing was changed"
-    _in=${_in:-$3}
-    if [[ $_in =~ ^($4)$ ]]; then printf -v "$1" '%s' "$_in"; return; fi
-    echo "    $5"
-  done
-}
-ask_yes() {   # <variable> <question> <default 1|0>
-  local _yn _d=n; [[ $3 == 1 ]] && _d=y
-  ask _yn "$2 (y/n)" "$_d" '[yYnN]' "y or n"
-  if [[ $_yn == [yY] ]]; then printf -v "$1" 1; else printf -v "$1" 0; fi
-}
-ask_password() {   # <variable> <whose>
-  local a b
-  while :; do
-    read -r -s -p "  password for $2: " a || die "no answer, nothing was changed"; echo
-    [[ -n $a ]] || { echo "    it can't be empty"; continue; }
-    read -r -s -p "  again: " b || die "no answer, nothing was changed"; echo
-    [[ $a == "$b" ]] && break
-    echo "    they differ, try again"
-  done
-  # only the hash is kept, and it is erased after use
-  printf -v "$1" '%s' "$(openssl passwd -6 -stdin <<< "$a")"
+# how to install, which editor, which loaders this live system can set up
+mode_question() {
+  command -v efibootmgr >/dev/null && LOADERS="limine efistub none"
+  if command -v grub-install >/dev/null && [[ -d /usr/lib/grub/x86_64-efi ]]; then LOADERS="limine grub ${LOADERS#limine }"; fi
+  section "How to install"
+  HELP[quick]="a few questions, good values for the rest"
+  HELP[detailed]="settings files in an editor, kernel options, fstab"
+  ask MODE "how much do you want to set up yourself" "${MODE:-quick}" 'quick|detailed' "quick or detailed"
+  if [[ $MODE == detailed ]]; then
+    HELP[nano]="easy: Ctrl+O saves, Ctrl+X leaves"; HELP[vim]=":wq saves and leaves"
+    ask EDITOR_ "editor" "$EDITOR_" 'nano|vim' "nano or vim"
+    if ! command -v "$EDITOR_" >/dev/null; then
+      if command -v apt-get >/dev/null; then apt-get install -y -q "$EDITOR_" >/dev/null 2>&1 || true
+      elif command -v pacman >/dev/null; then pacman -S --noconfirm --needed "$EDITOR_" >/dev/null 2>&1 || true; fi
+      command -v "$EDITOR_" >/dev/null || die "can't install $EDITOR_, start again and choose the other one"
+    fi
+  fi
 }
 questions() {   # <1 = also ask about partitions>
   local ram k tz ok=0
   ram=$(awk '/MemTotal/ {print int(($2 + 1048575) / 1048576)}' /proc/meminfo)
   tz=$(readlink -f /etc/localtime || true); tz=${tz#*/zoneinfo/}
-  [[ -n $TZ_ ]] || { TZ_=$tz; case $tz in */UTC|UTC|/*|"") TZ_=Europe/Chisinau ;; esac; }
+  [[ -n $TZ_ ]] || { TZ_=$tz; [[ -n $tz && $tz != /* && $tz != */UTC ]] || TZ_=UTC; }
   [[ -n $SWAP_GB ]] || SWAP_GB=$(( ram < 8 ? ram : 8 ))
+  pick_ui; mode_question
   while (( ! ok )); do
-    echo; echo "Enter = the value in [brackets]"
-    echo; echo "system"
-    ask HOSTNAME_ "computer name" "$HOSTNAME_" '[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?' "letters, digits and - only"
-    while :; do
-      ask USER_ "your user name" "$USER_" '[a-z_][a-z0-9_-]{0,30}' "small latin letters, digits, _ and -"
-      case $USER_ in root|bin|daemon|messagebus|uuidd|nobody|tester|lfs) echo "    this name is taken by the system"; USER_="" ;; *) break ;; esac
-    done
-    ask_password ROOT_HASH root
-    ask_password USER_HASH "$USER_"
-    while :; do
-      ask TZ_ "time zone" "$TZ_" '[A-Za-z0-9_+/-]+' "for example Europe/Chisinau"
-      [[ $TZ_ != /* && -f /usr/share/zoneinfo/$TZ_ ]] && break
-      echo "    no such time zone, for example Europe/Chisinau"
-    done
-    k=en; [[ $LANG_ == ru* ]] && k=ru
-    ask k "system language (en/ru)" "$k" 'en|ru' "en or ru"
-    if [[ $k == ru ]]; then LANG_=ru_RU.UTF-8; else LANG_=en_US.UTF-8; fi
-    k=us; [[ $KEYMAP_ == ru* ]] && k=ru
-    ask k "console keyboard: us, or ru = us + russian, switched with Alt+Shift" "$k" 'us|ru' "us or ru"
-    if [[ $k == ru ]]; then KEYMAP_=ruwin_alt_sh-UTF-8 FONT_=LatArCyrHeb-16; else KEYMAP_=us FONT_=""; fi
-    if [[ $1 == 1 ]]; then
-      echo; echo "disk"
-      ask SWAP_GB "swap partition, GB (0 = none; RAM is $ram GB, hibernation needs at least that much)" "$SWAP_GB" '0|[1-9][0-9]{0,2}' "a whole number"
-      ask ROOT_GB "PMO Linux partition, GB (0 = all the remaining space)" "$ROOT_GB" '0|[3-9][0-9]|[1-9][0-9]{2,4}' "0, or at least 30"
-      ask ESP_MB "boot partition for kernels, MB" "$ESP_MB" '25[6-9]|2[6-9][0-9]|[3-9][0-9]{2}|[1-9][0-9]{3}' "256 or more"
-      ask_yes COMPRESS "compress files on the disk with zstd" "$COMPRESS"
-      ask_yes SPLIT_HOME "keep /home in its own subvolume, so rolling the system back doesn't touch your files" "$SPLIT_HOME"
+    if [[ $MODE == detailed ]]; then
+      USER_=${USER_:-user} INIT=${INIT:-openrc} KERNEL=${KERNEL:-lts} LOADER=${LOADER:-limine}; KVER=${KVER:-auto}
+      edit_settings "$1"
+      section "Passwords"; ask_password ROOT_HASH root; ask_password USER_HASH "$USER_"
+      kernel_choice
+      # the list of options is ready now, so that nothing has to be asked in the middle of the build
+      if [[ $KEDIT == 1 && $KERNEL != own ]]; then
+        KFRAG=$(mktemp /tmp/pmo-kernel.XXXXXX); cp "$HERE/kernel.config" "$KFRAG"; edit "$KFRAG"
+      fi
+    else
+      section "System"
+      ask HOSTNAME_ "computer name" "$HOSTNAME_" '[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?' "letters, digits and - only"
+      while :; do
+        ask USER_ "your user name" "$USER_" '[a-z_][a-z0-9_-]{0,30}' "small latin letters, digits, _ and -"
+        reserved_user "$USER_" || break
+        note "the name $USER_ is taken by the system"; USER_=""
+      done
+      ask_password ROOT_HASH root
+      ask_password USER_HASH "$USER_"
+      while :; do
+        ask TZ_ "time zone" "$TZ_" '[A-Za-z0-9_+/-]+' "for example Europe/Berlin"
+        [[ $TZ_ != /* && -f /usr/share/zoneinfo/$TZ_ ]] && break
+        note "no such time zone, for example Europe/Berlin"
+      done
+      HELP[en]="English"; HELP[ru]="Russian"; HELP[us]="English only"
+      k=en; [[ $LANG_ == ru* ]] && k=ru
+      ask k "language of the system" "$k" 'en|ru' "en or ru"
+      if [[ $k == ru ]]; then LANG_=ru_RU.UTF-8; else LANG_=en_US.UTF-8; fi
+      HELP[ru]="English and Russian, Alt+Shift"
+      k=us; [[ $KEYMAP_ == ru* ]] && k=ru
+      ask k "console keyboard" "$k" 'us|ru' "us or ru"
+      if [[ $k == ru ]]; then KEYMAP_=ruwin_alt_sh-UTF-8 FONT_=LatArCyrHeb-16; else KEYMAP_=us FONT_=""; fi
+      if [[ $1 == 1 ]]; then
+        section "Disk"
+        ask SWAP_GB "swap partition, GB (0 = none, RAM is $ram GB, hibernation needs at least that much)" "$SWAP_GB" '0|[1-9][0-9]{0,2}' "a whole number"
+        ask ROOT_GB "PMO Linux partition, GB (0 = all the remaining space)" "$ROOT_GB" '0|[3-9][0-9]|[1-9][0-9]{2,4}' "0, or at least 30"
+      fi
+      system_questions
+      section "Build"
+      ask JOBS "parallel compiler processes (advised for this RAM: $AUTO_JOBS)" "$JOBS" '[1-9][0-9]{0,2}' "a number"
+      ask PACKAGES "more packages at the end, separated by spaces (hyprland kitty = desktop, adds hours on a slow computer)" "$PACKAGES" '[a-z0-9+_. -]*' "names separated by spaces"
     fi
-    system_questions
-    echo; echo "build"
-    ask JOBS "parallel compiler processes (advised for this RAM: $AUTO_JOBS)" "$JOBS" '[1-9][0-9]{0,2}' "a number"
-    ask_yes TESTS "run the glibc, binutils and gcc tests (the book advises it, adds hours)" "$TESTS"
-    show_config "$1"
-    ask_yes ok "is everything right" 1
+    if [[ " $PACKAGES " == *" hyprland "* && " $PACKAGES " != *" seatd "* ]]; then PACKAGES+=" seatd"; fi
+    if [[ " $PACKAGES " == *" seatd "* && " $SERVICES " != *" seatd "* ]]; then SERVICES+=" seatd"; fi
+    section "Check"
+    if [[ $UI == text ]]; then show_config "$1"; ask_yes ok "is everything right" 1
+    else ask_yes ok "$(show_config "$1")
+
+Is everything right" 1; fi
   done
+  if [[ $UI != text ]]; then clear; fi
 }
 # newest versions from kernel.org; the numbers here are only for when it doesn't answer
 kernel_version() {   # <longterm|stable>
   local v; v=$(curl -fsSL -m 20 https://www.kernel.org/finger_banner 2>/dev/null | grep "latest $1" | grep -v EOL | awk '{print $NF}' | sort -V | tail -1 || true)
   if [[ $v =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then echo "$v"; elif [[ $1 == stable ]]; then echo 7.3.4; else echo 6.18.68; fi
 }
-system_questions() {
-  local l="limine efistub none" g
-  command -v efibootmgr >/dev/null || l="limine none"
-  if command -v grub-install >/dev/null && [[ -d /usr/lib/grub/x86_64-efi ]]; then l="limine grub ${l#limine }"; fi
-  echo; echo "init, kernel, boot loader"
-  ask INIT "init: openrc" "${INIT:-openrc}" 'openrc' "only openrc for now"
-  echo "    lts    = universal kernel, the newest long-term version. works on almost any computer"
-  echo "    newest = the same universal config, the newest stable version"
-  echo "    own    = none now: you configure and build it later, the system doesn't boot until then"
-  ask KERNEL "kernel: lts, newest or own" "${KERNEL:-lts}" 'lts|newest|own' "lts, newest or own"
+kernel_choice() {
   case $KERNEL in
-    lts)    KVER=$(kernel_version longterm); echo "    $KVER" ;;
-    newest) KVER=$(kernel_version stable); echo "    $KVER" ;;
-    own)    KVER=own; l="limine none" ;;
+    lts)    if [[ $KVER == auto || $KVER == own || -z $KVER || $MODE != detailed ]]; then KVER=$(kernel_version longterm); fi ;;
+    newest) if [[ $KVER == auto || $KVER == own || -z $KVER || $MODE != detailed ]]; then KVER=$(kernel_version stable); fi ;;
+    own)    KVER=own ;;
   esac
+}
+system_questions() {
+  local l=$LOADERS
+  section "Kernel and boot loader"
+  INIT=openrc
+  HELP[lts]="universal, the newest long-term version"; HELP[newest]="universal, the newest stable version"
+  HELP[own]="none now, you build it later. doesn't boot until then"
+  ask KERNEL "kernel" "${KERNEL:-lts}" 'lts|newest|own' "lts, newest or own"
+  kernel_choice
+  if [[ $KERNEL == own ]]; then l="limine none"; fi
   [[ " $l " == *" ${LOADER:-limine} "* ]] || LOADER=limine
   ask_yes FIRMWARE "firmware for wi-fi, video, bluetooth (650 MB to download)" "$FIRMWARE"
-  ask LOADER "boot loader: $l" "${LOADER:-limine}" "${l// /|}" "one of: $l"
-  read -r -p "  extra kernel parameters (usually nothing) [$EXTRA]: " g || true; EXTRA=${g:-$EXTRA}
+  HELP[limine]="small and simple, the default"; HELP[grub]="the well-known one"; HELP[efistub]="no menu, UEFI starts the kernel itself"; HELP[none]="set it up by hand"
+  ask LOADER "boot loader" "${LOADER:-limine}" "${l// /|}" "one of: $l"
+  ask EXTRA "extra kernel parameters (usually empty)" "$EXTRA" "[^\"'\\\\]*" "no quotes"
 }
 show_config() {
   echo; echo "  name      $HOSTNAME_, user $USER_"
@@ -195,11 +209,14 @@ show_config() {
     echo "  disk      boot $ESP_MB MB, system $root, swap $SWAP_GB GB, compression $c, /home: $h"
   fi
   echo "  boot      $INIT, kernel $KERNEL$( [[ $KERNEL == own ]] || echo " $KVER"), $LOADER"
-  echo "  build     $JOBS processes, tests: $( [[ $TESTS == 1 ]] && echo yes || echo no )"; echo
+  echo "  build     $JOBS processes${CFLAGS_:+, $CFLAGS_}, tests: $( [[ $TESTS == 1 ]] && echo yes || echo no )"
+  echo "  packages  ${PACKAGES:-none}"
+  echo "  services  ${SERVICES:-none}"
 }
 save_config() {
   local k
   ( umask 077; for k in $CONF_KEYS; do printf '%s=%s\n' "$k" "${!k}"; done > "$CONF.new" ); mv "$CONF.new" "$CONF"
+  if [[ -n ${KFRAG:-} && -f $KFRAG ]]; then cp "$KFRAG" "$TOP/kernel.config"; fi      # the live system forgets it after a reboot
 }
 load_config() {   # read as text, never executed
   local k v
@@ -231,17 +248,25 @@ choose_and_erase() {
   local d bad answer
   is_live || die "not a live session. boot from the Linux Mint USB first: a running system can't erase its own disk"
   [[ -t 0 || ${PMO_FAKE_LIVE:-} == 1 ]] || die "run it in a terminal"
-  echo; echo "disks:"
+  local -a menu=()
+  section "Disk"
+  if [[ $UI == text ]]; then echo "disks:"; fi
   while read -r d; do
     bad=$(disk_problem "$d")
-    printf '  %-14s %-8s %-26s %s\n' "$d" "$(lsblk -dnro SIZE "$d")" "$(lsblk -dno MODEL "$d")" "${bad:+[not available: $bad]}"
+    if [[ $UI == text ]]; then printf '  %-14s %-8s %-26s %s\n' "$d" "$(lsblk -dnro SIZE "$d")" "$(lsblk -dno MODEL "$d")" "${bad:+[not available: $bad]}"
+    elif [[ -z $bad ]]; then menu+=("$d" "$(lsblk -dnro SIZE "$d") $(lsblk -dno MODEL "$d")"); fi
   done < <(lsblk -dnpro NAME,TYPE | awk -v t="${PMO_FAKE_LIVE:-0}" '$2 == "disk" || (t == 1 && $2 == "loop") {print $1}' | grep -v zram)
-  echo; read -r -p "which disk becomes PMO Linux (full name, for example /dev/nvme0n1): " d
+  if [[ $UI == text ]]; then echo; read -r -p "which disk becomes PMO Linux (full name, for example /dev/nvme0n1): " d
+  else
+    (( ${#menu[@]} )) || die "no disk to install to: it must be free, not USB and at least 40 GB"
+    d=$(win --menu "This disk will be ERASED COMPLETELY" 16 76 7 "${menu[@]}") || { clear; die "left, nothing was changed"; }
+    clear
+  fi
   bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
   layout_problem "$d"
   echo; printf '\e[1;31mEVERYTHING on %s will be erased:\e[0m\n' "$d"
   lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL "$d"
-  echo "no way back. the laptop won't boot without the USB until PMO Linux gets a kernel and limine."
+  echo "there is no way back."
   read -r -p "to erase it type: ERASE ${d#/dev/}   > " answer
   [[ $answer == "ERASE ${d#/dev/}" ]] || die "not confirmed, nothing was changed"
   bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
@@ -318,7 +343,7 @@ attach() {
   elif [[ -f $CONF ]]; then
     load_config
     # a disk prepared before these questions existed
-    if [[ $CMD == build && -z $LOADER ]]; then system_questions; save_config; fi
+    if [[ $CMD == build && -z $LOADER ]]; then pick_ui; MODE=quick; system_questions; save_config; fi
   elif [[ $CMD == build ]]; then questions 0; save_config   # a disk prepared by an older version
   fi
   if [[ ! -d $TOP/@ ]]; then
@@ -575,7 +600,7 @@ export XDG_RUNTIME_DIR=/tmp/run-$(id -u)
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 EOF
   if ! grep -q "^$USER_:" "$f/passwd"; then
-    in_chroot /usr/sbin/useradd -m -s /bin/bash -G wheel,audio,video,input "$USER_" < /dev/null >> "$log" 2>&1 || fail "$log" "user $USER_"
+    in_chroot /usr/sbin/useradd -m -s /bin/bash -G "$GROUPS_" "$USER_" < /dev/null >> "$log" 2>&1 || fail "$log" "user $USER_"
   fi
   if [[ -n $USER_HASH ]]; then
     in_chroot /usr/sbin/chpasswd -e <<< "$USER_:$USER_HASH" >> "$log" 2>&1 || fail "$log" "password of $USER_"
@@ -610,13 +635,14 @@ more_packages() {
       say "$p ok"
     fi
   done
-  in_chroot /usr/bin/rc-update add dhcpcd default >> "$log" 2>&1
   # a git clone, so that pmo sync works
   if [[ ! -d $LFS/var/db/pmo/recipes/.git ]]; then
     rm -rf "${LFS:?}/var/db/pmo/clone"
     in_chroot /usr/bin/git clone -q https://github.com/bezdari-txt/pmo /var/db/pmo/clone >> "$log" 2>&1 || fail "$log" "git clone"
     rm -rf "${LFS:?}/var/db/pmo/recipes"; mv "$LFS/var/db/pmo/clone" "$LFS/var/db/pmo/recipes"
   fi
+  { echo "# settings of pmo. variables of the same name with PMO_ in front win over this file"
+    echo "JOBS=$JOBS"; echo "CFLAGS=$CFLAGS_"; } > "$LFS/etc/pmo.conf"
   mark a-packages; say "packages ok, $(timed $((SECONDS - t0)))"
 }
 kernel_org() {   # <directory url> <file>: into /sources, checked against the list from kernel.org
@@ -639,7 +665,7 @@ build_kernel() {
   if [[ ! -f $LFS$d/.pmo-unpacked ]]; then
     rm -rf "${LFS:?}$d"; tar -xf "$LFS/sources/linux-$KVER.tar.xz" -C "$LFS/usr/src"; touch "$LFS$d/.pmo-unpacked"
   fi
-  cp "$HERE/kernel.config" "$LFS$d/pmo.config"
+  if [[ -f $TOP/kernel.config ]]; then cp "$TOP/kernel.config" "$LFS$d/pmo.config"; else cp "$HERE/kernel.config" "$LFS$d/pmo.config"; fi
   if [[ ! -f $LFS$d/.pmo-config ]]; then
     in_chroot /bin/bash -ec "cd $d; make x86_64_defconfig; scripts/kconfig/merge_config.sh -m .config pmo.config; make olddefconfig" < /dev/null > "$log" 2>&1 || fail "$log" "kernel config"
     touch "$LFS$d/.pmo-config"
@@ -683,6 +709,40 @@ boot_loader() {
   mark "d-$LOADER-$KVER"
 }
 
+# detailed mode: the files that are worth a look before the first start
+review_files() {
+  local f yes
+  if [[ $MODE != detailed ]] || is_done e-review; then return; fi
+  if [[ ! -t 0 ]]; then warn "no terminal, /etc files are left as they are"; return; fi
+  pick_ui; section "Last look"
+  for f in /etc/fstab /etc/hosts /etc/profile /etc/conf.d/keymaps /etc/pmo.conf /boot/limine.conf; do
+    [[ -f $LFS$f ]] || continue
+    ask_yes yes "open $f in $EDITOR_" 0
+    if [[ $yes == 1 ]]; then edit "$LFS$f"; fi
+  done
+  if [[ $UI != text ]]; then clear; fi
+  findmnt --verify --tab-file "$LFS/etc/fstab" 2>&1 | grep -E '\[E\]' | sed 's/^/    fstab: /' || true
+  mark e-review
+}
+your_packages() {
+  local p log=$STATE/log/f-packages.log failed="" s
+  if is_done f-packages; then return; fi
+  for p in $PACKAGES; do
+    if [[ -d $LFS/var/lib/pmo/installed/$p ]]; then continue; fi
+    if [[ -z $(find "$LFS/var/db/pmo/recipes" -name "$p.pmo" -print -quit) && ! -d $LFS/var/db/pmo/recipes/repos/pmo-extra ]]; then
+      in_chroot /usr/bin/pmo -y repo add https://github.com/bezdari-txt/pmo-extra < /dev/null > "$log" 2>&1 || warn "pmo-extra is not added, see $log"
+    fi
+    say "$p and what it needs"
+    # the system already boots, so a failure here doesn't stop the installation
+    if ! in_chroot /usr/bin/pmo -y install "$p" < /dev/null > "$log.$p" 2>&1; then failed+="$p "; warn "$p failed, log: ${log#"$LFS"}.$p"; fi
+  done
+  for s in $SERVICES; do
+    if [[ -x $LFS/etc/init.d/$s ]]; then in_chroot /usr/bin/rc-update add "$s" default >> "$log" 2>&1 || true; else warn "no service $s"; fi
+  done
+  if [[ -n $failed ]]; then warn "not installed: $failed- try again in the new system: pmo install $failed"; fi
+  mark f-packages
+}
+
 status() {
   local s name d=0 t=0
   for s in "$HERE"/bootstrap/steps/*.sh; do
@@ -710,6 +770,8 @@ case $CMD in
     build_kernel
     get_firmware
     boot_loader
+    review_files
+    your_packages
     status
     sync
     if [[ $KERNEL == own ]]; then say "everything except the kernel is ready. how to add yours: cat /root/OWN-KERNEL in the shell of: pmo-install enter"

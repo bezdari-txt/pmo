@@ -1,8 +1,8 @@
 # the installer, and pmo-boot: limine and its menu for every kernel in /boot
 name=pmo-install
-version=3
-url=file:///var/db/pmo/recipes/files/pmo-install-3.tar.gz
-sha256=ce8b1656d7039277e8832bca6e6f6f6cf70a27554da7847b0d3b4f3009df4597
+version=4
+url=file:///var/db/pmo/recipes/files/pmo-install-4.tar.gz
+sha256=cd1c48bb43dac69c013a8db7cf6357cf285367ccf4bc1b34659e2a6ec10eaa0a
 deps=(bash coreutils util-linux tar zstd curl openssl limine btrfs-progs dosfstools e2fsprogs)
 
 package() {
