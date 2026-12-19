@@ -3,7 +3,7 @@
 run it after changing anything in src/ or pmo-install:   python3 release.py
 the version is taken from PMO_VERSION in src/pmo and VERSION in pmo-install, and RELEASE below
 for src/release (os-release and the logo): raise it first."""
-RELEASE = '3'
+RELEASE = '4'
 import gzip, hashlib, io, pathlib, re, tarfile
 root = pathlib.Path(__file__).resolve().parent
 def pack(name, version, files, recipe):
