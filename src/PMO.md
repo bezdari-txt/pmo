@@ -169,6 +169,9 @@ A draft is a starting point: check the dependencies and options before installin
 Run it inside of a clone of a recipe repository: it changes the file there. The checksum is of the file that came
 at that moment, so build the package before publishing.
 
+The installer needs nothing else: it downloads the sources of the base system by the recipes (`pmo fetch`), only the
+temporary tools of chapters 5-7 have a list of their own in `installer/wget-list-openrc`.
+
 ### 4.2.5 Going back
 
 - before a package is replaced by another version, the old one is packed into `PMO_PKGS` (the two newest are kept).

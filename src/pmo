@@ -6,7 +6,7 @@
 set -uo pipefail
 umask 022   # a stricter umask would leak into / and /usr through the merge
 
-PMO_VERSION=0.14.0
+PMO_VERSION=0.15.0
 
 # ---------- settings (override with environment variables) ----------
 PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
@@ -196,7 +196,9 @@ fetch_url() {
     if [[ $url == file://* ]]; then
       cp "${url#file://}" "$file.part" || return 1
     else
-      curl -fL --retry 3 -o "$file.part" "$url" >&2 || return 1
+      # a mirror of gnu may be down or behind, the main server is slower but has everything
+      curl -fL --retry 3 --connect-timeout 30 -o "$file.part" "$url" >&2 \
+        || { [[ $url == *://ftpmirror.gnu.org/* ]] && curl -fL --retry 3 -o "$file.part" "${url/ftpmirror.gnu.org/ftp.gnu.org\/gnu}" >&2; } || return 1
     fi
     mv "$file.part" "$file"
   fi
@@ -749,6 +751,20 @@ cmd_install() {
     if [[ " $* " == *" $p "* ]] || ! is_installed "$p"; then plan+=("$p"); fi
   done
   run_plan "${plan[@]}"
+}
+
+# pmo fetch <pkg...>: only download the sources and check them, without dependencies
+cmd_fetch() {
+  local p t bad=""
+  (( $# )) || die "pmo fetch <package...>"
+  t=$(mktemp -d /tmp/pmo-fetch.XXXXXX)
+  for p in "${@##*/}"; do
+    recipe_exists "$p" || { warn "no recipe for '$p'"; bad+="$p "; continue; }
+    if [[ -n $(recipe_var "$p" url) ]] && ! fetch "$p" > /dev/null; then bad+="$p "; continue; fi
+    fetch_extra "$p" "$t" || bad+="$p "
+  done
+  rm -rf "${t:?}"
+  [[ -z $bad ]] || { warn "not downloaded: $bad"; return 1; }
 }
 
 cmd_update() {
@@ -1732,7 +1748,7 @@ cmd_bump() {
     /^version=/ && !a { print "version=" v; a = 1; next }
     /^url=/ && !b     { print "url=" u; print "sha256=" s; b = 1; next }
     /^(md5|sha256)=/  { next }
-    { print }' "$f" > "$tmp/recipe"
+    { print }' "$f" | sed -E "/^(version|url|#)|:\/\//! s/-$(re_quote "$ver")([^0-9.]|\.[^0-9]|\$)/-$new\\1/g" > "$tmp/recipe"
   bash -n "$tmp/recipe" || { rm -rf "${tmp:?}"; die "the recipe would be broken, nothing was changed"; }
   diff -u --label old --label new "$f" "$tmp/recipe"
   cat "$tmp/recipe" > "$f"; rm -rf "${tmp:?}"
@@ -1788,6 +1804,7 @@ usage() {
 pmo $PMO_VERSION — put me on 🔥
 
   pmo install <pkg...>       build and install (with dependencies)
+  pmo fetch   <pkg...>       only download the sources
   pmo remove  <pkg...>       remove
   pmo update                 update everything whose recipe has a new version (or: upgrade)
   pmo rollback <pkg> [ver]   put the previous version back (saved before every update)
@@ -1858,6 +1875,7 @@ case $cmd in
   pack)      cmd_pack "$@" ;;
   makebin)   cmd_makebin "$@" ;;
   rollback)  cmd_rollback "$@" ;;
+  fetch)     cmd_fetch "$@" ;;
   snapshot)  cmd_snapshot "$@" ;;
   bump)      cmd_bump "$@" ;;
   adopt)     cmd_adopt "$@" ;;

@@ -423,6 +423,8 @@ package() { cp e "$PKGDIR/usr/share/envv"; }'
 # configure scripts read names like SRCDIR, so everything of ours except PKGDIR and MAKEFLAGS starts with PMO_
 check "only PKGDIR, MAKEFLAGS and PMO_ names are added" '[[ -z $(comm -23 "$PMO_ROOT/usr/share/envv" <(env | sed "s/=.*//" | sort) | grep -vE "^(PKGDIR|MAKEFLAGS|PMO_[A-Z_]+|CFLAGS|CXXFLAGS|_|SHLVL|PWD|OLDPWD)$") ]]'
 
+"$PMO" fetch envv > "$T/out" 2>&1; rm -rf "$PMO_CACHE/cf"
+check "fetch downloads without building" '"$PMO" fetch cf > "$T/out" 2>&1 && [[ -n $(ls "$PMO_CACHE/cf") ]] && ! "$PMO" fetch nothing-like-that > "$T/out" 2>&1'
 echo "rollback and bump (0.14.0)"
 export PMO_PKGS=$T/pkgs14
 mk() { pkg rb "$1" "all:\ninstall:\n\tinstall -d \$(DESTDIR)/usr/share/rb\n\techo $1 > \$(DESTDIR)/usr/share/rb/v\n\ttouch \$(DESTDIR)/usr/share/rb/only-$1\n"; recipe t rb "$1" ""; }
@@ -441,9 +443,9 @@ check "no such version, nothing happens" '! "$PMO" -y rollback rb 0.5 > "$T/out"
 W=$T/w14; mkdir -p "$W"/bp/{2.90,2.91} "$T/clone/cat"; echo x > "$W/x"; tar -czf "$W/bp/2.90/bp-2.90.1.tar.gz" -C "$W" x; echo y > "$W/x"; tar -czf "$W/bp/2.91/bp-2.91.0.tar.gz" -C "$W" x
 ( cd "$W" && exec python3 -m http.server 18767 --bind 127.0.0.1 ) > /dev/null 2>&1 & web=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do curl -fs http://127.0.0.1:18767/ > /dev/null && break; sleep 0.3; done
-printf 'name=bp\nversion=2.90.1\nurl=http://127.0.0.1:18767/bp/2.90/bp-$version.tar.gz\nmd5=0123\nsha256=\ndeps=()\npackage() { :; }\n' > "$T/clone/cat/bp.pmo"
+printf 'name=bp\nversion=2.90.1\nurl=http://127.0.0.1:18767/bp/2.90/bp-$version.tar.gz\nmd5=0123\nsha256=\ndeps=()\npackage() { : /doc/bp-2.90.1; }\n' > "$T/clone/cat/bp.pmo"
 ( cd "$T/clone" && "$PMO" bump bp ) > "$T/out" 2>&1
-check "bump: version, directory and checksum" 'grep -qx "version=2.91.0" "$T/clone/cat/bp.pmo" && grep -qF "bp/2.91/bp-\$version.tar.gz" "$T/clone/cat/bp.pmo" && grep -qx "sha256=$(sha256sum < "$W/bp/2.91/bp-2.91.0.tar.gz" | cut -d" " -f1)" "$T/clone/cat/bp.pmo" && ! grep -q "^md5" "$T/clone/cat/bp.pmo"'
+check "bump: version, directory and checksum" 'grep -qx "version=2.91.0" "$T/clone/cat/bp.pmo" && grep -qF "bp/2.91/bp-\$version.tar.gz" "$T/clone/cat/bp.pmo" && grep -qx "sha256=$(sha256sum < "$W/bp/2.91/bp-2.91.0.tar.gz" | cut -d" " -f1)" "$T/clone/cat/bp.pmo" && ! grep -q "^md5" "$T/clone/cat/bp.pmo" && grep -q "doc/bp-2.91.0;" "$T/clone/cat/bp.pmo"'
 check "bump: a version that doesn't exist changes nothing" '! ( cd "$T/clone" && "$PMO" bump bp 9.9 ) > "$T/out" 2>&1 && grep -qx "version=2.91.0" "$T/clone/cat/bp.pmo"'
 kill $web
 

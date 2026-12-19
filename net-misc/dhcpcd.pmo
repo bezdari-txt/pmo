@@ -1,7 +1,7 @@
 name=dhcpcd
-version=10.5.2
+version=10.5.3
 url=https://github.com/NetworkConfiguration/dhcpcd/releases/download/v$version/dhcpcd-$version.tar.xz
-md5=b7bc4570c8ffd0cc1c6dbd3a847caeee
+sha256=d6ed68a8ab4abe8759c5ec35545d2b3e4abbb9bf3c184d2c7a88eb4cac887fe1
 deps=(glibc)
 
 build() {

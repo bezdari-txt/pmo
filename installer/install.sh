@@ -481,6 +481,12 @@ get_sources() {
     done
     rm -f "$f"; bad+=("$url")
   done < "$HERE/wget-list-openrc"
+  # the list above is only for the temporary tools of chapters 5-7. the packages of the system
+  # come by their recipes: there is no curl inside until the very end
+  say "sources of the packages"
+  if ! PMO_RECIPES=$REPO PMO_CACHE=$LFS/sources PMO_ROOT=$LFS bash "$REPO/src/pmo" fetch $(grep -vx grub "$REPO/ORDER") < /dev/null; then
+    bad+=("sources of the packages, see above")
+  fi
   if (( ${#bad[@]} )); then
     warn "not downloaded (or wrong checksum):"; printf '  %s\n' "${bad[@]}" >&2
     die "start the script again. if it keeps failing, the server may be down, try later"
