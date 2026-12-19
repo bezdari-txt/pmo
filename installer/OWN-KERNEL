@@ -1,0 +1,30 @@
+Your own kernel. The system doesn't boot until this is done.
+Do it inside the system: from the live drive, "bash pmo-install enter".
+
+1. Sources: https://www.kernel.org
+
+     cd /usr/src
+     curl -fLO https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-VERSION.tar.xz
+     tar xf linux-VERSION.tar.xz && cd linux-VERSION
+
+2. Config. From zero, or starting from the universal one (works on almost any computer):
+
+     make x86_64_defconfig
+     scripts/kconfig/merge_config.sh -m .config /usr/src/pmo-universal.config
+     make olddefconfig
+     make menuconfig
+
+   There is no initramfs, so these must be built in (=y), not modules: the driver of the disk
+   (NVMe, AHCI...), BTRFS_FS, VFAT_FS, EFI_PARTITION, DEVTMPFS, DEVTMPFS_MOUNT, EFI_STUB.
+   The firmware is compressed: FW_LOADER_COMPRESS=y and FW_LOADER_COMPRESS_ZSTD=y.
+
+3. Build and install
+
+     make -j$(nproc)
+     make modules_install
+     cp arch/x86/boot/bzImage /boot/vmlinuz-$(make -s kernelrelease)
+
+4. Loader: limine and a menu for every kernel in /boot. Run it after every new kernel.
+
+     pmo-boot
+     exit

@@ -1,0 +1,11 @@
+name=git
+version=2.56.1
+url=https://www.kernel.org/pub/software/scm/git/git-$version.tar.xz
+md5=d2df0c50f3efa05e578ef0fe0bc198b9
+deps=(glibc curl openssl expat zlib pcre perl python)
+
+build() {
+  ./configure --prefix=/usr --with-gitconfig=/etc/gitconfig --with-python=python3 --with-libpcre2
+  make NO_RUST=1
+}
+package() { make DESTDIR="$PKGDIR" NO_RUST=1 perllibdir=/usr/lib/perl5/5.44/site_perl install; }

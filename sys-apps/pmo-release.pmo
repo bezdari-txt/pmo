@@ -1,0 +1,11 @@
+# who we are: /etc/os-release and the logo. programs keep their own default look
+name=pmo-release
+version=2
+url=file:///var/db/pmo/recipes/files/pmo-release-2.tar.gz
+sha256=05dcb6e18000e27337829e9cdd71a4096d5fc8fd195d5ace0c7c984fb1b9ffc8
+deps=()
+
+package() {
+  install -vDm644 os-release "$PKGDIR"/etc/os-release
+  install -vDm644 logo.txt "$PKGDIR"/usr/share/pmo/logo.txt
+}

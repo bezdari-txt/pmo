@@ -1,0 +1,11 @@
+name=lzo
+version=2.10
+url=https://www.oberhumer.com/opensource/lzo/download/lzo-$version.tar.gz
+md5=39d3f3f9c55c87b1e5d6888e1420f4b5
+deps=(glibc)
+
+build() {
+  ./configure --prefix=/usr --enable-shared --disable-static --docdir=/usr/share/doc/lzo-$version
+  make
+}
+package() { make DESTDIR="$PKGDIR" install; }

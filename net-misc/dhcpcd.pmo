@@ -1,0 +1,41 @@
+name=dhcpcd
+version=10.5.2
+url=https://github.com/NetworkConfiguration/dhcpcd/releases/download/v$version/dhcpcd-$version.tar.xz
+md5=b7bc4570c8ffd0cc1c6dbd3a847caeee
+deps=(glibc)
+
+build() {
+  ./configure --prefix=/usr                \
+              --sysconfdir=/etc            \
+              --libexecdir=/usr/lib/dhcpcd \
+              --dbdir=/var/lib/dhcpcd      \
+              --runstatedir=/run           \
+              --privsepuser=dhcpcd
+  make
+}
+package() {
+  make DESTDIR="$PKGDIR" install
+  mkdir -p "$PKGDIR"/etc/init.d
+  cat > "$PKGDIR"/etc/init.d/dhcpcd << "EOF"
+#!/sbin/openrc-run
+description="DHCP client: gets an IP address and DNS"
+command="/usr/sbin/dhcpcd"
+command_args="-q -B"
+command_background="yes"
+pidfile="/run/dhcpcd-openrc.pid"
+
+depend() {
+  provide net
+  need localmount
+  use wpa_supplicant
+  after bootmisc udev-trigger
+}
+EOF
+  chmod 755 "$PKGDIR"/etc/init.d/dhcpcd
+}
+# the network part runs as this user, not as root
+post_install() {
+  getent group dhcpcd >/dev/null || groupadd -g 52 dhcpcd
+  getent passwd dhcpcd >/dev/null || useradd -c 'dhcpcd PrivSep' -d /var/lib/dhcpcd -g dhcpcd -s /bin/false -u 52 dhcpcd
+  install -m700 -o dhcpcd -g dhcpcd -d /var/lib/dhcpcd
+}

@@ -1,0 +1,11 @@
+# pmo itself
+name=pmo
+version=0.9.0
+url=file:///var/db/pmo/recipes/files/pmo-0.9.0.tar.gz
+sha256=747e9041480cdafd5c0461a84d3beb37ef71fc298c1126abc5f9e06338bf71ae
+deps=(bash coreutils findutils gawk grep sed tar binutils)
+
+package() {
+  install -Dm755 pmo "$PKGDIR"/usr/bin/pmo
+  install -Dm644 PMO.md "$PKGDIR"/usr/share/doc/pmo/PMO.md
+}

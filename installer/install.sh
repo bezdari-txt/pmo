@@ -1,0 +1,730 @@
+#!/usr/bin/env bash
+# PMO Linux installer: builds the whole system from source on an erased disk.
+# made for a live system (Linux Mint, Arch...) started in UEFI mode. normally pmo-install starts it.
+#
+#   pmo-install            start, or continue where it stopped (also after a reboot)
+#   pmo-install enter      shell inside the new system
+#   pmo-install status     what is done
+#   pmo-install config     answer the questions again (everything except the partitions)
+#
+# the disk is asked for and erased only once. if a PMO-ROOT partition already exists, it is
+# used as it is and nothing is erased. all questions are at the start, then it works alone.
+# IMG=/path/file.img SIZE=40G    work in an image file, disks are not touched
+set -Eeuo pipefail
+umask 022
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(dirname "$HERE")      # the recipes
+CMD=${1:-build}
+case $CMD in build|enter|status|config) ;; *) sed -n '2,12s/^# \?//p' "$0"; exit 1 ;; esac
+say()  { printf '\e[1;34m>>>\e[0m %s\n' "$*"; }
+warn() { printf '\e[33m!!!\e[0m %s\n' "$*" >&2; }
+die()  { printf '\e[31mxxx\e[0m %s\n' "$*" >&2; exit 1; }
+
+(( EUID == 0 )) || die "root only, run it with sudo"
+[[ $(uname -m) == x86_64 ]] || die "x86_64 only"
+
+# a private mount namespace: nothing we mount is visible to the host, and everything is
+# unmounted by itself when the script ends, even after ctrl-c or kill -9
+if [[ ${PMO_NS:-} != 1 ]]; then
+  export PMO_NS=1
+  inhibit=()
+  if [[ $CMD == build ]] && command -v systemd-inhibit >/dev/null && systemd-inhibit true 2>/dev/null; then
+    inhibit=(systemd-inhibit --what=sleep:idle:handle-lid-switch --who=pmo --why="building LFS")
+  fi
+  exec "${inhibit[@]}" unshare -m --propagation private bash "$HERE/${0##*/}" "$@"
+fi
+
+OWNER_HOME=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+IMG=${IMG:+$(realpath -m "$IMG")}
+SIZE=${SIZE:-40G}
+LFS=/mnt/lfs
+LFS_TGT=x86_64-lfs-linux-gnu
+mem=$(awk '/MemTotal/ {print int($2 / 1572864)}' /proc/meminfo)     # 1.5 GB per compiler process
+AUTO_JOBS=$(( mem < 1 ? 1 : mem < $(nproc) ? mem : $(nproc) ))
+TOP=/mnt/.pmo-top
+CONF=$TOP/bootstrap.conf          # outside of the system and its snapshots, root only
+
+# ---------- host checks ----------
+is_live() { [[ -d /run/casper || -d /cdrom/casper || -d /run/live || -d /run/archiso || $(findmnt -no FSTYPE /) =~ ^(overlay|aufs|tmpfs|squashfs)$ || ${PMO_FAKE_LIVE:-} == 1 ]]; }
+missing_tools() {
+  local t
+  for t in bison gawk gcc g++ m4 make patch perl python3 texi2any xz curl bzip2 gzip \
+           sfdisk wipefs losetup mkfs.btrfs mkfs.vfat btrfs mkswap openssl unshare runuser zstd modinfo; do
+    command -v "$t" >/dev/null || printf '%s ' "$t"
+  done
+  [[ -e /usr/include/stdio.h ]] || printf 'stdio.h '
+}
+check_host() {
+  local miss gccver; miss=$(missing_tools)
+  if [[ -n $miss ]]; then
+    warn "missing: $miss"
+    if is_live && command -v apt-get >/dev/null; then
+      say "installing build tools into the live session (lives in RAM)"
+      apt-get update -q || true
+      apt-get install -y -q build-essential bison gawk m4 patch perl python3 texinfo xz-utils curl \
+        bzip2 fdisk btrfs-progs dosfstools openssl zstd kmod efibootmgr || die "apt failed. is the internet connected?"
+      miss=$(missing_tools); [[ -z $miss ]] || die "still missing: $miss"
+    elif is_live && command -v pacman >/dev/null; then
+      say "installing build tools into the live session (lives in RAM)"
+      mount -o remount,size=75% /run/archiso/cowspace 2>/dev/null || true
+      pacman -Sy --noconfirm --needed base-devel python perl texinfo curl btrfs-progs dosfstools openssl kmod zstd >/dev/null || die "pacman failed. is the internet connected?"
+      miss=$(missing_tools); [[ -z $miss ]] || die "still missing: $miss"
+    else
+      die "install them: gcc g++ bison gawk m4 make patch perl python3 texinfo xz curl btrfs-progs dosfstools"
+    fi
+  fi
+  awk --version 2>&1 | grep -q GNU || die "awk must be gawk"
+  if ! sh --version 2>&1 | grep -qi bash; then
+    # the book needs it. changed only in a live session, which is gone after a reboot
+    is_live || die "/bin/sh must be bash"
+    ln -sf bash /bin/sh
+  fi
+  gccver=$(gcc -dumpfullversion)
+  if [[ $(printf '%s\n' 16.2.0 "$gccver" | sort -V | tail -1) != 16.2.0 ]]; then
+    warn "host gcc is $gccver, the book was tested only up to 16.2.0. it may fail in chapter 5"
+  fi
+}
+
+# ---------- questions ----------
+CONF_KEYS="HOSTNAME_ USER_ ROOT_HASH USER_HASH TZ_ LANG_ KEYMAP_ FONT_ ESP_MB SWAP_GB ROOT_GB COMPRESS SPLIT_HOME JOBS TESTS INIT LOADER KERNEL KVER FIRMWARE EXTRA"
+HOSTNAME_=pmo USER_="" ROOT_HASH="" USER_HASH="" TZ_="" LANG_=en_US.UTF-8 KEYMAP_=us FONT_=""
+ESP_MB=1024 SWAP_GB="" ROOT_GB=0 COMPRESS=1 SPLIT_HOME=1 JOBS=$AUTO_JOBS TESTS=0
+INIT="" LOADER="" KERNEL="" KVER="" FIRMWARE=1 EXTRA=""
+
+ask() {   # <variable> <question> <default> <regex of a valid answer> <hint when invalid>
+  local _in
+  while :; do
+    read -r -p "  $2${3:+ [$3]}: " _in || die "no answer, nothing was changed"
+    _in=${_in:-$3}
+    if [[ $_in =~ ^($4)$ ]]; then printf -v "$1" '%s' "$_in"; return; fi
+    echo "    $5"
+  done
+}
+ask_yes() {   # <variable> <question> <default 1|0>
+  local _yn _d=n; [[ $3 == 1 ]] && _d=y
+  ask _yn "$2 (y/n)" "$_d" '[yYnN]' "y or n"
+  if [[ $_yn == [yY] ]]; then printf -v "$1" 1; else printf -v "$1" 0; fi
+}
+ask_password() {   # <variable> <whose>
+  local a b
+  while :; do
+    read -r -s -p "  password for $2: " a || die "no answer, nothing was changed"; echo
+    [[ -n $a ]] || { echo "    it can't be empty"; continue; }
+    read -r -s -p "  again: " b || die "no answer, nothing was changed"; echo
+    [[ $a == "$b" ]] && break
+    echo "    they differ, try again"
+  done
+  # only the hash is kept, and it is erased after use
+  printf -v "$1" '%s' "$(openssl passwd -6 -stdin <<< "$a")"
+}
+questions() {   # <1 = also ask about partitions>
+  local ram k tz ok=0
+  ram=$(awk '/MemTotal/ {print int(($2 + 1048575) / 1048576)}' /proc/meminfo)
+  tz=$(readlink -f /etc/localtime || true); tz=${tz#*/zoneinfo/}
+  [[ -n $TZ_ ]] || { TZ_=$tz; case $tz in */UTC|UTC|/*|"") TZ_=Europe/Chisinau ;; esac; }
+  [[ -n $SWAP_GB ]] || SWAP_GB=$(( ram < 8 ? ram : 8 ))
+  while (( ! ok )); do
+    echo; echo "Enter = the value in [brackets]"
+    echo; echo "system"
+    ask HOSTNAME_ "computer name" "$HOSTNAME_" '[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?' "letters, digits and - only"
+    while :; do
+      ask USER_ "your user name" "$USER_" '[a-z_][a-z0-9_-]{0,30}' "small latin letters, digits, _ and -"
+      case $USER_ in root|bin|daemon|messagebus|uuidd|nobody|tester|lfs) echo "    this name is taken by the system"; USER_="" ;; *) break ;; esac
+    done
+    ask_password ROOT_HASH root
+    ask_password USER_HASH "$USER_"
+    while :; do
+      ask TZ_ "time zone" "$TZ_" '[A-Za-z0-9_+/-]+' "for example Europe/Chisinau"
+      [[ $TZ_ != /* && -f /usr/share/zoneinfo/$TZ_ ]] && break
+      echo "    no such time zone, for example Europe/Chisinau"
+    done
+    k=en; [[ $LANG_ == ru* ]] && k=ru
+    ask k "system language (en/ru)" "$k" 'en|ru' "en or ru"
+    if [[ $k == ru ]]; then LANG_=ru_RU.UTF-8; else LANG_=en_US.UTF-8; fi
+    k=us; [[ $KEYMAP_ == ru* ]] && k=ru
+    ask k "console keyboard: us, or ru = us + russian, switched with Alt+Shift" "$k" 'us|ru' "us or ru"
+    if [[ $k == ru ]]; then KEYMAP_=ruwin_alt_sh-UTF-8 FONT_=LatArCyrHeb-16; else KEYMAP_=us FONT_=""; fi
+    if [[ $1 == 1 ]]; then
+      echo; echo "disk"
+      ask SWAP_GB "swap partition, GB (0 = none; RAM is $ram GB, hibernation needs at least that much)" "$SWAP_GB" '0|[1-9][0-9]{0,2}' "a whole number"
+      ask ROOT_GB "PMO Linux partition, GB (0 = all the remaining space)" "$ROOT_GB" '0|[3-9][0-9]|[1-9][0-9]{2,4}' "0, or at least 30"
+      ask ESP_MB "boot partition for kernels, MB" "$ESP_MB" '25[6-9]|2[6-9][0-9]|[3-9][0-9]{2}|[1-9][0-9]{3}' "256 or more"
+      ask_yes COMPRESS "compress files on the disk with zstd" "$COMPRESS"
+      ask_yes SPLIT_HOME "keep /home in its own subvolume, so rolling the system back doesn't touch your files" "$SPLIT_HOME"
+    fi
+    system_questions
+    echo; echo "build"
+    ask JOBS "parallel compiler processes (advised for this RAM: $AUTO_JOBS)" "$JOBS" '[1-9][0-9]{0,2}' "a number"
+    ask_yes TESTS "run the glibc, binutils and gcc tests (the book advises it, adds hours)" "$TESTS"
+    show_config "$1"
+    ask_yes ok "is everything right" 1
+  done
+}
+# newest versions from kernel.org; the numbers here are only for when it doesn't answer
+kernel_version() {   # <longterm|stable>
+  local v; v=$(curl -fsSL -m 20 https://www.kernel.org/finger_banner 2>/dev/null | grep "latest $1" | grep -v EOL | awk '{print $NF}' | sort -V | tail -1 || true)
+  if [[ $v =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then echo "$v"; elif [[ $1 == stable ]]; then echo 7.3.4; else echo 6.18.68; fi
+}
+system_questions() {
+  local l="limine efistub none" g
+  command -v efibootmgr >/dev/null || l="limine none"
+  if command -v grub-install >/dev/null && [[ -d /usr/lib/grub/x86_64-efi ]]; then l="limine grub ${l#limine }"; fi
+  echo; echo "init, kernel, boot loader"
+  ask INIT "init: openrc" "${INIT:-openrc}" 'openrc' "only openrc for now"
+  echo "    lts    = universal kernel, the newest long-term version. works on almost any computer"
+  echo "    newest = the same universal config, the newest stable version"
+  echo "    own    = none now: you configure and build it later, the system doesn't boot until then"
+  ask KERNEL "kernel: lts, newest or own" "${KERNEL:-lts}" 'lts|newest|own' "lts, newest or own"
+  case $KERNEL in
+    lts)    KVER=$(kernel_version longterm); echo "    $KVER" ;;
+    newest) KVER=$(kernel_version stable); echo "    $KVER" ;;
+    own)    KVER=own; l="limine none" ;;
+  esac
+  [[ " $l " == *" ${LOADER:-limine} "* ]] || LOADER=limine
+  ask_yes FIRMWARE "firmware for wi-fi, video, bluetooth (650 MB to download)" "$FIRMWARE"
+  ask LOADER "boot loader: $l" "${LOADER:-limine}" "${l// /|}" "one of: $l"
+  read -r -p "  extra kernel parameters (usually nothing) [$EXTRA]: " g || true; EXTRA=${g:-$EXTRA}
+}
+show_config() {
+  echo; echo "  name      $HOSTNAME_, user $USER_"
+  echo "  locale    $LANG_, keyboard $KEYMAP_, time zone $TZ_"
+  if [[ $1 == 1 ]]; then
+    local root="all the rest" c=off h="inside the system"
+    [[ $ROOT_GB == 0 ]] || root="$ROOT_GB GB"; [[ $COMPRESS == 0 ]] || c=zstd; [[ $SPLIT_HOME == 0 ]] || h="own subvolume"
+    echo "  disk      boot $ESP_MB MB, system $root, swap $SWAP_GB GB, compression $c, /home: $h"
+  fi
+  echo "  boot      $INIT, kernel $KERNEL$( [[ $KERNEL == own ]] || echo " $KVER"), $LOADER"
+  echo "  build     $JOBS processes, tests: $( [[ $TESTS == 1 ]] && echo yes || echo no )"; echo
+}
+save_config() {
+  local k
+  ( umask 077; for k in $CONF_KEYS; do printf '%s=%s\n' "$k" "${!k}"; done > "$CONF.new" ); mv "$CONF.new" "$CONF"
+}
+load_config() {   # read as text, never executed
+  local k v
+  while IFS='=' read -r k v; do
+    if [[ " $CONF_KEYS " == *" $k "* ]]; then printf -v "$k" '%s' "$v"; fi
+  done < "$CONF"
+}
+
+# ---------- disk ----------
+part() { [[ $1 == *[0-9] ]] && echo "${1}p$2" || echo "$1$2"; }      # nvme0n1 -> nvme0n1p2, sda -> sda2
+
+# why a disk must not be erased (empty = it may)
+disk_problem() {
+  local d=$1 type used holders size
+  [[ -b $d ]] || { echo "no such disk"; return; }
+  type=$(lsblk -dnro TYPE "$d")
+  [[ $type == disk || ( $type == loop && ${PMO_FAKE_LIVE:-} == 1 ) ]] || { echo "this is a $type, not a whole disk"; return; }
+  used=$(lsblk -nro MOUNTPOINTS "$d" | sed 's/\\x0a/\n/g' | grep -v '^$' | sort -u | tr '\n' ' ' || true)
+  [[ -z $used ]] || { echo "in use: $used"; return; }
+  holders=$(lsblk -nro TYPE "$d" | grep -vE '^(disk|part|loop)$' | sort -u | tr '\n' ' ' || true)
+  [[ -z $holders ]] || { echo "has open $holders(close it or reboot the live USB)"; return; }
+  [[ $(lsblk -dnro RO "$d") == 0 ]] || { echo "read-only"; return; }
+  [[ $(lsblk -dnro TRAN "$d") != usb ]] || { echo "USB drive"; return; }
+  size=$(blockdev --getsize64 "$d")
+  (( size >= 40 * 1000 ** 3 || ${PMO_FAKE_LIVE:-0} == 1 )) || echo "smaller than 40 GB"
+}
+
+choose_and_erase() {
+  local d bad answer
+  is_live || die "not a live session. boot from the Linux Mint USB first: a running system can't erase its own disk"
+  [[ -t 0 || ${PMO_FAKE_LIVE:-} == 1 ]] || die "run it in a terminal"
+  echo; echo "disks:"
+  while read -r d; do
+    bad=$(disk_problem "$d")
+    printf '  %-14s %-8s %-26s %s\n' "$d" "$(lsblk -dnro SIZE "$d")" "$(lsblk -dno MODEL "$d")" "${bad:+[not available: $bad]}"
+  done < <(lsblk -dnpro NAME,TYPE | awk -v t="${PMO_FAKE_LIVE:-0}" '$2 == "disk" || (t == 1 && $2 == "loop") {print $1}' | grep -v zram)
+  echo; read -r -p "which disk becomes PMO Linux (full name, for example /dev/nvme0n1): " d
+  bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
+  layout_problem "$d"
+  echo; printf '\e[1;31mEVERYTHING on %s will be erased:\e[0m\n' "$d"
+  lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL "$d"
+  echo "no way back. the laptop won't boot without the USB until PMO Linux gets a kernel and limine."
+  read -r -p "to erase it type: ERASE ${d#/dev/}   > " answer
+  [[ $answer == "ERASE ${d#/dev/}" ]] || die "not confirmed, nothing was changed"
+  bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
+  lsblk -nrpo NAME "$d" | tac | while read -r p; do wipefs -aq "$p"; done
+  partition_disk "$d"
+  ROOTDEV=$(part "$d" 2)
+  say "$d is ready"
+}
+settle_parts() {
+  for _ in 1 2 3 4 5 6; do [[ -b $(part "$1" 2) ]] && return; sleep 0.5; done
+  partx -a "$1" 2>/dev/null || true; sleep 0.5
+  [[ -b $(part "$1" 2) ]] || die "the kernel doesn't see partitions of $1"
+}
+layout_problem() {
+  local mb; mb=$(( $(blockdev --getsize64 "$1") / 1048576 ))
+  (( mb >= ESP_MB + SWAP_GB * 1024 + (ROOT_GB == 0 ? 28 : ROOT_GB) * 1024 + 4 )) \
+    || die "$1 has only $((mb / 1024)) GB, that's not enough for these sizes. nothing was changed, start again"
+}
+# 1 = boot (ESP), 2 = system, 3 = swap. the system gets 64 MB less than its partition:
+# room for a LUKS2 header later
+partition_disk() {
+  local d=$1 mb root size
+  mb=$(( $(blockdev --getsize64 "$d") / 1048576 ))
+  root=$(( ROOT_GB == 0 ? mb - ESP_MB - SWAP_GB * 1024 - 4 : ROOT_GB * 1024 ))
+  { echo "label: gpt"
+    echo "size=${ESP_MB}MiB, type=U, name=\"PMO-ESP\""
+    echo "size=${root}MiB, type=L, name=\"PMO-ROOT\""
+    if [[ $SWAP_GB != 0 ]]; then echo "size=${SWAP_GB}GiB, type=S, name=\"PMO-SWAP\""; fi
+  } | sfdisk -q --wipe always "$d"
+  udevadm settle 2>/dev/null || true
+  settle_parts "$d"
+  size=$(blockdev --getsize64 "$(part "$d" 2)")
+  mkfs.vfat -F32 -n PMO-ESP "$(part "$d" 1)" >/dev/null
+  if [[ $SWAP_GB != 0 ]]; then mkswap -q -L PMO-SWAP "$(part "$d" 3)"; fi
+  # the system partition last: its label means "this disk is ready"
+  mkfs.btrfs -q -f -L PMO-ROOT -b $(( (size / 1048576 - 64) * 1048576 )) "$(part "$d" 2)"
+}
+
+# ---------- image file instead of a disk (IMG=...) ----------
+attach_image() {
+  local free
+  if [[ ! -e $IMG ]]; then
+    [[ $CMD == build ]] || die "$IMG doesn't exist"
+    free=$(df --output=avail -BG "$(dirname "$IMG")" | tail -1 | tr -dc 0-9)
+    (( free >= 35 )) || die "only ${free}G free near $IMG, 35G are needed"
+    truncate -s "$SIZE" "$IMG.part"
+    mv "$IMG.part" "$IMG"; chown "${SUDO_USER:-root}:" "$IMG"
+  fi
+  LOOP=$(losetup -j "$IMG" | head -1 | cut -d: -f1)      # never attach one image twice
+  if [[ -z $LOOP ]]; then LOOP=$(losetup -fP --show "$IMG"); fi
+  if [[ $(blkid -p -o value -s PTTYPE "$LOOP" || true) != gpt ]]; then
+    questions 1; layout_problem "$LOOP"; partition_disk "$LOOP"
+  else settle_parts "$LOOP"; fi
+  ROOTDEV=${LOOP}p2
+}
+
+LOOP=""
+attach() {
+  local n opts
+  if [[ -n $IMG ]]; then attach_image
+  else
+    ROOTDEV=$(blkid -c /dev/null -t LABEL=PMO-ROOT -o device || true)
+    n=$(grep -c . <<< "$ROOTDEV" || true)
+    (( n <= 1 )) || die "several PMO-ROOT partitions: $(tr '\n' ' ' <<< "$ROOTDEV")"
+    if [[ -z $ROOTDEV ]]; then
+      [[ $CMD == build ]] || die "no PMO-ROOT partition found, run pmo-install first"
+      questions 1
+      choose_and_erase
+    else say "found PMO-ROOT on $ROOTDEV, continuing there (nothing is erased)"; fi
+  fi
+  mkdir -p "$TOP" "$LFS"
+  mount -t btrfs "$ROOTDEV" "$TOP"
+  if [[ -n $USER_ ]]; then save_config                     # just answered
+  elif [[ -f $CONF ]]; then
+    load_config
+    # a disk prepared before these questions existed
+    if [[ $CMD == build && -z $LOADER ]]; then system_questions; save_config; fi
+  elif [[ $CMD == build ]]; then questions 0; save_config   # a disk prepared by an older version
+  fi
+  if [[ ! -d $TOP/@ ]]; then
+    btrfs -q subvolume create "$TOP/@"
+    if [[ $SPLIT_HOME == 1 ]]; then btrfs -q subvolume create "$TOP/@home"; fi
+  fi
+  opts=noatime; if [[ $COMPRESS == 1 ]]; then opts+=,compress=zstd:1; fi
+  mount -t btrfs -o "subvol=@,$opts" "$ROOTDEV" "$LFS"
+  if [[ -d $TOP/@home ]]; then mkdir -p "$LFS/home"; mount -t btrfs -o "subvol=@home,$opts" "$ROOTDEV" "$LFS/home"; fi
+  # swap helps gcc on small RAM, a live session keeps its own files in RAM too
+  if [[ $CMD == build && -z $IMG && -z ${PMO_FAKE_LIVE:-} && -n $(blkid -t LABEL=PMO-SWAP -o device || true) ]]; then
+    swapon -L PMO-SWAP 2>/dev/null || true
+  fi
+  if [[ -n $LOOP ]]; then losetup -d "$LOOP" 2>/dev/null || true; fi      # really detached after the last unmount
+  chown root:root "$LFS"; chmod 755 "$LFS"
+  # a copy on the disk: after a reboot the live session is empty again
+  if [[ $CMD == build && $HERE != "$LFS"/* ]]; then
+    rm -rf "$LFS/opt/pmo-src"; mkdir -p "$LFS/opt"; cp -r "$REPO" "$LFS/opt/pmo-src"; chown -R root:root "$LFS/opt/pmo-src"
+  fi
+  STATE=$LFS/var/lib/pmo-bootstrap
+}
+snapshot() {
+  [[ -d $TOP/@$1 ]] || btrfs -q subvolume snapshot -r $TOP/@ "$TOP/@$1"
+}
+
+# ---------- sources ----------
+get_sources() {
+  local url f md5 bad=()
+  mkdir -p "$LFS/sources"; chmod a+wt "$LFS/sources"
+  while read -r url; do
+    [[ -n $url ]] || continue
+    f=$LFS/sources/${url##*/}
+    md5=$(awk -v f="${url##*/}" '$2 == f {print $1}' "$HERE/md5sums")
+    [[ -f $f && $(md5sum < "$f" | cut -d' ' -f1) == "$md5" ]] && continue
+    say "downloading ${url##*/}"
+    for u in "$url" "${url/ftpmirror.gnu.org/ftp.gnu.org/gnu}"; do
+      rm -f "$f"
+      curl -fL -# --retry 3 --connect-timeout 30 -o "$f" "$u" || true
+      [[ -f $f && $(md5sum < "$f" | cut -d' ' -f1) == "$md5" ]] && continue 2
+    done
+    rm -f "$f"; bad+=("$url")
+  done < "$HERE/wget-list-openrc"
+  if (( ${#bad[@]} )); then
+    warn "not downloaded (or wrong checksum):"; printf '  %s\n' "${bad[@]}" >&2
+    die "start the script again. if it keeps failing, the server may be down, try later"
+  fi
+}
+
+# ---------- steps with stamps ----------
+is_done() { [[ -e $STATE/done/$1 ]]; }
+mark()    { mkdir -p "$STATE/done"; : > "$STATE/done/$1"; }
+fail() {
+  local log=$1
+  echo; tail -n 25 "$log" | sed 's/^/    /'
+  cp "$log" "$OWNER_HOME/pmo-fail.log"; chown "${SUDO_USER:-root}:" "$OWNER_HOME/pmo-fail.log"
+  die "$2 failed. full log: $OWNER_HOME/pmo-fail.log. after fixing just start the script again"
+}
+timed() { printf '%dm%02ds' $(( $1 / 60 )) $(( $1 % 60 )); }
+
+# the wrapper around a book step: unpack, step in, run, clean up
+make_step() {   # <step file> <sources dir>
+  local tb; tb=$(sed -n 's/^# source: //p' "$1")
+  cat <<EOF
+set -eo pipefail; set +h; umask 022
+cd "$2"
+dir=\$(tar -tf "$tb" | sed -n '1{s|^\./||;s|/.*||;p}')
+[ -n "\$dir" ]; rm -rf "./\$dir"
+tar --no-same-owner -xf "$tb"
+cd "\$dir"
+$(cat "$1")
+cd "$2"; rm -rf "./\$dir"
+EOF
+}
+
+cross_tools() {
+  local s name log t0
+  # chapter 4: layout and the lfs user
+  mkdir -p "$LFS"/{etc,var/lib,lib64,tools} "$LFS"/usr/{bin,lib,sbin} "$STATE/log"
+  for s in bin lib sbin; do [[ -L $LFS/$s ]] || ln -s "usr/$s" "$LFS/$s"; done
+  getent group lfs >/dev/null || groupadd -g 5555 lfs
+  id lfs >/dev/null 2>&1 || useradd -u 5555 -s /bin/bash -g lfs -m -k /dev/null lfs
+  local home; home=$(getent passwd lfs | cut -d: -f6)
+  # on every start, so a continued build gets it too. $STATE in var/lib stays root's
+  chown lfs "$LFS"/{usr{,/*},var,var/lib,etc,tools,lib64}
+  for s in usr usr/bin usr/lib usr/sbin var var/lib etc tools lib64; do
+    runuser -u lfs -- test -w "$LFS/$s" || die "user lfs can't write to $LFS/$s"
+  done
+  # the book needs yacc to be bison. a private wrapper, the host's yacc stays as it is
+  mkdir -p "$home/hostbin"; printf '#!/bin/sh\nexec bison -y "$@"\n' > "$home/hostbin/yacc"; chmod 755 "$home/hostbin/yacc"
+  for s in "$HERE"/bootstrap/steps/[56]-*.sh; do
+    name=$(basename "$s" .sh); is_done "$name" && continue
+    log=$STATE/log/$name.log; t0=$SECONDS
+    say "$name"
+    make_step "$s" "$LFS/sources" > "$home/step.sh"; chmod 644 "$home/step.sh"
+    runuser -u lfs -- env -i HOME="$home" TERM="${TERM:-linux}" LFS=$LFS LC_ALL=POSIX LFS_TGT=$LFS_TGT \
+      PATH="$LFS/tools/bin:$home/hostbin:/usr/bin" CONFIG_SITE=$LFS/usr/share/config.site \
+      MAKEFLAGS="-j$JOBS" bash "$home/step.sh" < /dev/null > "$log" 2>&1 || fail "$log" "$name"
+    if [[ $name == 5-*-glibc ]]; then
+      # the book's sanity check: programs must ask for /lib64/..., not for $LFS/...
+      runuser -u lfs -- env PATH="$LFS/tools/bin:/usr/bin" bash -c \
+        "cd ~ && echo 'int main(){}' | $LFS_TGT-gcc -x c - -o t.out && $LFS_TGT-readelf -l t.out | grep -q 'interpreter: /lib64/ld-linux-x86-64.so.2' && rm t.out" \
+        >> "$log" 2>&1 || fail "$log" "cross compiler check"
+    fi
+    mark "$name"; say "$name ok, $(timed $((SECONDS - t0)))"
+  done
+}
+
+kernfs() {
+  mkdir -p "$LFS"/{dev,proc,sys,run}
+  mount --bind /dev "$LFS/dev"
+  mount -t devpts devpts -o gid=5,mode=0620 "$LFS/dev/pts"
+  mount -t proc proc "$LFS/proc"
+  mount -t sysfs sysfs "$LFS/sys"
+  mount -t tmpfs tmpfs "$LFS/run"
+  if [[ -h $LFS/dev/shm ]]; then install -d -m 1777 "$LFS$(realpath /dev/shm)"
+  else mount -t tmpfs -o nosuid,nodev tmpfs "$LFS/dev/shm"; fi
+}
+in_chroot() {
+  chroot "$LFS" /usr/bin/env -i HOME=/root TERM="${TERM:-linux}" PS1='(pmo) \u:\w\$ ' \
+    PATH=/usr/bin:/usr/sbin MAKEFLAGS="-j$JOBS" TESTSUITEFLAGS="-j$JOBS" \
+    PMO_CACHE=/sources PMO_JOBS="$JOBS" PMO_TEST="${RUN_TESTS:-0}" PMO_TZ="$TZ_" "$@"
+}
+
+chroot_tools() {
+  local s name log t0
+  if ! is_done chown-root; then
+    chown --from lfs -R root:root "$LFS"/{usr,var,etc,tools,lib64}
+    chown root:root "$LFS"/{usr,var,var/lib,etc,lib64}
+    chown -R root:root "$LFS/sources"
+    s=$(find "$LFS"/{usr,var,etc,tools,lib64} -xdev \( -user lfs -o -group lfs \) -print -quit)
+    [[ -z $s ]] || die "still owned by lfs: $s"
+    mark chown-root
+  fi
+  kernfs
+  mkdir -p "$STATE/log"
+  if ! is_done 7-files; then
+    say "7-files"
+    { echo "set -e; umask 022"; cat "$HERE/bootstrap/chroot-files.sh"; } > "$STATE/step.sh"
+    in_chroot /bin/bash +h /var/lib/pmo-bootstrap/step.sh > "$STATE/log/7-files.log" 2>&1 || fail "$STATE/log/7-files.log" 7-files
+    mark 7-files
+  fi
+  for s in "$HERE"/bootstrap/steps/7-*.sh; do
+    name=$(basename "$s" .sh); is_done "$name" && continue
+    log=$STATE/log/$name.log; t0=$SECONDS
+    say "$name"
+    make_step "$s" /sources > "$STATE/step.sh"
+    in_chroot /bin/bash /var/lib/pmo-bootstrap/step.sh < /dev/null > "$log" 2>&1 || fail "$log" "$name"
+    mark "$name"; say "$name ok, $(timed $((SECONDS - t0)))"
+  done
+  if ! is_done 7-cleanup; then
+    rm -rf "$LFS"/usr/share/{info,man,doc}/* "$LFS/tools"
+    find "$LFS"/usr/{lib,libexec} -name '*.la' -delete
+    mark 7-cleanup
+    sync; snapshot temptools
+    say "temporary tools are ready, snapshot @temptools saved"
+  fi
+}
+
+base_system() {
+  local p log t0 total n=0
+  tar -xzOf "$(ls "$REPO"/files/pmo-[0-9]*.tar.gz | sort -V | tail -1)" --wildcards "*/pmo" > "$LFS/usr/bin/pmo.new"; chmod 755 "$LFS/usr/bin/pmo.new"; mv "$LFS/usr/bin/pmo.new" "$LFS/usr/bin/pmo"
+  # refreshed on every start: a newer archive brings fixed recipes
+  mkdir -p "$LFS/var/db/pmo/recipes"; cp -r "$REPO/." "$LFS/var/db/pmo/recipes/"
+  chown -R root:root "$LFS/var/db/pmo"
+  total=$(grep -vcx grub "$REPO/ORDER")
+  while read -r p; do
+    [[ $p == grub ]] && continue          # PMO Linux boots with limine
+    n=$((n + 1)); log=$STATE/log/8-$p.log
+    if ! is_done "8-$p"; then
+      t0=$SECONDS; say "[$n/$total] pmo install $p"
+      if [[ ! -d $LFS/var/lib/pmo/installed/$p ]]; then
+        RUN_TESTS=0; if [[ $TESTS == 1 && " glibc binutils gcc " == *" $p "* ]]; then RUN_TESTS=1; fi
+        if ! in_chroot /usr/bin/env PMO_TAKE=1 PMO_PACK=1 /usr/bin/pmo -y install "$p" < /dev/null > "$log" 2>&1; then
+          cat "$LFS/var/log/pmo/$p"-*.log >> "$log" 2>/dev/null || true
+          fail "$log" "$p"
+        fi
+        grep -E '^!!!' "$log" | grep -vE 'core system|make a backup' || true
+      fi
+      if [[ -f $HERE/bootstrap/after/$p.sh ]]; then
+        { echo "set -eo pipefail; set +h; umask 022"; cat "$HERE/bootstrap/after/$p.sh"; } > "$STATE/step.sh"
+        in_chroot /bin/bash /var/lib/pmo-bootstrap/step.sh < /dev/null > "$log.after" 2>&1 || fail "$log.after" "setup of $p"
+      fi
+      mark "8-$p"; say "[$n/$total] $p ok, $(timed $((SECONDS - t0)))"
+    fi
+  done < "$REPO/ORDER"
+  if ! is_done 8-cleanup; then
+    find "$LFS"/usr/lib "$LFS"/usr/libexec -name '*.la' -delete
+    find "$LFS/usr" -depth -name "$LFS_TGT*" -exec rm -rf {} +
+    in_chroot /usr/sbin/userdel -r tester >/dev/null 2>&1 || true
+    mark 8-cleanup
+    sync; snapshot base
+  fi
+}
+
+# chapters 9-10: the answers, services and fstab
+configure_system() {
+  local f=$LFS/etc opts=noatime uuid esp swap log=$STATE/log/9-config.log t
+  if is_done 9-config; then return; fi
+  say "9-config: name, users, language, services, fstab"
+  if ! is_done 9-services; then
+    { echo "set -eo pipefail; umask 022"; cat "$HERE/bootstrap/config/services.sh"; } > "$STATE/step.sh"
+    in_chroot /bin/bash /var/lib/pmo-bootstrap/step.sh < /dev/null > "$log" 2>&1 || fail "$log" services
+    mark 9-services
+  fi
+  echo "$HOSTNAME_" > "$f/hostname"
+  printf '127.0.0.1 localhost\n127.0.1.1 %s\n::1       localhost ip6-localhost ip6-loopback\nff02::1   ip6-allnodes\nff02::2   ip6-allrouters\n' "$HOSTNAME_" > "$f/hosts"
+  ln -sfn "/usr/share/zoneinfo/$TZ_" "$f/localtime"
+  cat > "$f/profile" <<EOF
+# Begin /etc/profile
+
+for i in \$(locale); do
+  unset \${i%=*}
+done
+
+if [[ "\$TERM" = linux ]]; then
+  export LANG=C.UTF-8
+else
+  export LANG=$LANG_
+fi
+
+# End /etc/profile
+EOF
+  # keyboard and font: only if kbd really has them, otherwise login could get strange
+  if [[ -n $(find "$LFS/usr/share/keymaps" -name "$KEYMAP_.map*" 2>/dev/null | head -1) ]]; then
+    sed -i "s/^keymap=.*/keymap=\"$KEYMAP_\"/" "$f/conf.d/keymaps"
+  else warn "kbd has no keymap $KEYMAP_, the console keyboard stays us"; fi
+  if [[ -n $FONT_ ]]; then
+    if [[ -n $(find "$LFS/usr/share/consolefonts" -name "$FONT_.psf*" 2>/dev/null | head -1) ]]; then
+      sed -i "s/^consolefont=.*/consolefont=\"$FONT_\"/" "$f/conf.d/consolefont"
+      in_chroot /usr/bin/rc-update add consolefont boot >> "$log" 2>&1 || fail "$log" consolefont
+    else warn "kbd has no font $FONT_, the default one stays"; fi
+  fi
+  # fstab by UUID: names like nvme0n1p2 may change
+  if [[ $COMPRESS == 1 ]]; then opts+=,compress=zstd:1; fi
+  uuid=$(blkid -p -o value -s UUID "$ROOTDEV")
+  esp=$(blkid -p -o value -s UUID "${ROOTDEV%2}1"); swap=$(blkid -p -o value -s UUID "${ROOTDEV%2}3" 2>/dev/null || true)
+  [[ -n $uuid && -n $esp ]] || die "can't read partition UUIDs"
+  { echo "# file system  mount-point  type  options  dump  fsck"
+    echo "UUID=$uuid  /      btrfs  subvol=@,$opts  0  0"
+    if [[ -d $TOP/@home ]]; then echo "UUID=$uuid  /home  btrfs  subvol=@home,$opts  0  0"; fi
+    echo "UUID=$esp  /boot  vfat  noatime,umask=0077  0  2"
+    if [[ -n $swap ]]; then echo "UUID=$swap  swap   swap   pri=1  0  0"; fi
+  } > "$f/fstab"
+  # without /etc/shadow the hashes would land in the world-readable /etc/passwd
+  [[ -f $f/shadow ]] || die "/etc/shadow is missing: the setup of shadow didn't run"
+  # users. hashes go through stdin, so they are not visible in the process list
+  if [[ -n $ROOT_HASH ]]; then
+    in_chroot /usr/sbin/chpasswd -e <<< "root:$ROOT_HASH" >> "$log" 2>&1 || fail "$log" "root password"
+  fi
+  # no logind here, so the login shell makes the directory wayland programs need
+  mkdir -p "$f/skel"
+  cat > "$f/skel/.bash_profile" << "EOF"
+export XDG_RUNTIME_DIR=/tmp/run-$(id -u)
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+EOF
+  if ! grep -q "^$USER_:" "$f/passwd"; then
+    in_chroot /usr/sbin/useradd -m -s /bin/bash -G wheel,audio,video,input "$USER_" < /dev/null >> "$log" 2>&1 || fail "$log" "user $USER_"
+  fi
+  if [[ -n $USER_HASH ]]; then
+    in_chroot /usr/sbin/chpasswd -e <<< "$USER_:$USER_HASH" >> "$log" 2>&1 || fail "$log" "password of $USER_"
+  fi
+  mark 9-config
+  ROOT_HASH="" USER_HASH=""; save_config
+  say "9-config ok"
+}
+
+# ---------- what makes it boot ----------
+EXTRAS="ca-certificates curl pmo pmo-release limine btrfs-progs dosfstools dhcpcd wpa-supplicant git pmo-install"
+mount_boot() {
+  mkdir -p "$LFS/boot"
+  if ! mountpoint -q "$LFS/boot"; then mount "${ROOTDEV%2}1" "$LFS/boot"; fi
+}
+more_packages() {
+  local log=$STATE/log/a-packages.log t0=$SECONDS p l
+  if is_done a-packages; then return; fi
+  say "packages: $EXTRAS"
+  cp -L /etc/resolv.conf "$LFS/etc/resolv.conf"
+  # the new system can't download anything before it has curl: these two are fetched from here
+  for p in ca-certificates curl; do
+    l=$(awk -F= '/^version=/ {v = $2} /^url=/ {u = substr($0, 5); gsub(/\$version/, v, u); print u; exit}' "$(find "$REPO" -name "$p.pmo" | head -1)")
+    [[ -s $LFS/sources/${l##*/} ]] || curl -fL -# --retry 5 -o "$LFS/sources/${l##*/}" "$l"
+  done
+  for p in $EXTRAS; do
+    if [[ ! -d $LFS/var/lib/pmo/installed/$p || $p == pmo ]]; then
+      if ! in_chroot /usr/bin/env PMO_TAKE=1 PMO_PACK=1 PMO_BIN=1 /usr/bin/pmo -y install "$p" < /dev/null > "$log" 2>&1; then
+        for l in $(sed -n 's/^!!! .* failed, log: //p' "$log"); do tail -n 60 "$LFS$l"; done > "$log.2" 2>&1 || true
+        cat "$log.2" >> "$log"; fail "$log" "$p"
+      fi
+      say "$p ok"
+    fi
+  done
+  in_chroot /usr/bin/rc-update add dhcpcd default >> "$log" 2>&1
+  # a git clone, so that pmo sync works
+  if [[ ! -d $LFS/var/db/pmo/recipes/.git ]]; then
+    rm -rf "${LFS:?}/var/db/pmo/clone"
+    in_chroot /usr/bin/git clone -q https://github.com/bezdari-txt/pmo /var/db/pmo/clone >> "$log" 2>&1 || fail "$log" "git clone"
+    rm -rf "${LFS:?}/var/db/pmo/recipes"; mv "$LFS/var/db/pmo/clone" "$LFS/var/db/pmo/recipes"
+  fi
+  mark a-packages; say "packages ok, $(timed $((SECONDS - t0)))"
+}
+kernel_org() {   # <directory url> <file>: into /sources, checked against the list from kernel.org
+  local f=$LFS/sources/$2 sum
+  sum=$(curl -fsSL --retry 3 "$1/sha256sums.asc" | awk -v f="$2" '$2 == f {print $1}')
+  [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "no checksum for $2 on kernel.org. is there internet, and does this version exist?"
+  if [[ -f $f ]] && sha256sum --status -c <<< "$sum  $f"; then return 0; fi
+  say "downloading $2"; rm -f "$f"
+  curl -fL -# --retry 5 -o "$f" "$1/$2"
+  sha256sum --status -c <<< "$sum  $f" || { rm -f "$f"; die "$2: wrong checksum, start again"; }
+}
+build_kernel() {
+  local log=$STATE/log/b-kernel.log t0=$SECONDS d=/usr/src/linux-$KVER
+  if is_done "b-kernel-$KVER"; then return; fi
+  if [[ $KERNEL == own ]]; then
+    cp "$HERE/kernel.config" "$LFS/usr/src/pmo-universal.config"; cp "$HERE/OWN-KERNEL" "$LFS/root/OWN-KERNEL"
+    return
+  fi
+  kernel_org "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x" "linux-$KVER.tar.xz"
+  if [[ ! -f $LFS$d/.pmo-unpacked ]]; then
+    rm -rf "${LFS:?}$d"; tar -xf "$LFS/sources/linux-$KVER.tar.xz" -C "$LFS/usr/src"; touch "$LFS$d/.pmo-unpacked"
+  fi
+  cp "$HERE/kernel.config" "$LFS$d/pmo.config"
+  if [[ ! -f $LFS$d/.pmo-config ]]; then
+    in_chroot /bin/bash -ec "cd $d; make x86_64_defconfig; scripts/kconfig/merge_config.sh -m .config pmo.config; make olddefconfig" < /dev/null > "$log" 2>&1 || fail "$log" "kernel config"
+    touch "$LFS$d/.pmo-config"
+  fi
+  say "kernel $KVER, this is long"
+  in_chroot /bin/bash -ec "cd $d; make; make INSTALL_MOD_STRIP=1 modules_install; v=\$(make -s kernelrelease); cp arch/x86/boot/bzImage /boot/vmlinuz-\$v; cp .config /boot/config-\$v" \
+    < /dev/null > "$log" 2>&1 || fail "$log" "kernel"
+  rm -rf "${LFS:?}$d"
+  mark "b-kernel-$KVER"; say "kernel ok, $(timed $((SECONDS - t0)))"
+}
+get_firmware() {
+  local u=https://cdn.kernel.org/pub/linux/kernel/firmware f d=$LFS/sources/linux-firmware t0=$SECONDS
+  if [[ $FIRMWARE == 0 ]] || is_done "c-firmware-$KVER"; then return; fi
+  f=$(curl -fsSL --retry 3 $u/sha256sums.asc | awk '$2 ~ /^linux-firmware-20[0-9]+\.tar\.xz$/ {print $2}' | sort -V | tail -1)
+  [[ -n $f ]] || die "no list of firmware on kernel.org, start again"
+  kernel_org $u "$f"
+  say "firmware for the drivers of this kernel"
+  rm -rf "${LFS:?}/sources/linux-firmware"; mkdir -p "$d"; tar -xf "$LFS/sources/$f" -C "$d" --strip-components=1
+  python3 "$HERE/firmware.py" "$d" "$LFS/usr/lib/modules" "$LFS/usr/lib/firmware"
+  mkdir -p "$LFS/usr/share/licenses/linux-firmware"; cp -r "$d"/LICEN[CS]E* "$d/WHENCE" "$LFS/usr/share/licenses/linux-firmware/" 2>/dev/null || true
+  rm -rf "${LFS:?}/sources/linux-firmware"
+  mark "c-firmware-$KVER"; say "firmware ok, $(timed $((SECONDS - t0)))"
+}
+boot_loader() {
+  local log=$STATE/log/d-loader.log pu v opts
+  if [[ $LOADER == none || $KERNEL == own ]] || is_done "d-$LOADER-$KVER"; then return; fi
+  say "boot loader: $LOADER"
+  if [[ $LOADER == limine ]]; then
+    in_chroot /usr/bin/env EXTRA="$EXTRA" /usr/sbin/pmo-boot < /dev/null > "$log" 2>&1 || fail "$log" limine
+  else
+    pu=$(blkid -p -o value -s PART_ENTRY_UUID "$ROOTDEV")
+    opts="root=PARTUUID=$pu rootfstype=btrfs rootflags=subvol=@ rootwait ro${EXTRA:+ $EXTRA}"
+    v=$(cd "$LFS/boot"; ls vmlinuz-* | sort -V | tail -1)
+    if [[ $LOADER == grub ]]; then
+      grub-install --target=x86_64-efi --efi-directory="$LFS/boot" --boot-directory="$LFS/boot" --removable --no-nvram > "$log" 2>&1 || fail "$log" grub
+      printf 'set timeout=5\nmenuentry "PMO Linux" {\n  linux /%s %s\n}\nmenuentry "PMO Linux rescue shell" {\n  linux /%s %s rw init=/bin/bash\n}\n' "$v" "$opts" "$v" "$opts" > "$LFS/boot/grub/grub.cfg"
+    else
+      efibootmgr --create --disk "/dev/$(lsblk -dnro PKNAME "$ROOTDEV")" --part 1 --label "PMO Linux" --loader "\\$v" --unicode "$opts" > "$log" 2>&1 || fail "$log" efistub
+    fi
+  fi
+  mark "d-$LOADER-$KVER"
+}
+
+status() {
+  local s name d=0 t=0
+  for s in "$HERE"/bootstrap/steps/*.sh; do
+    name=$(basename "$s" .sh); t=$((t + 1)); if is_done "$name"; then d=$((d + 1)); fi
+  done
+  say "chapters 5-7: $d of $t"
+  d=0; t=0
+  while read -r name; do [[ $name == grub ]] && continue; t=$((t + 1)); if is_done "8-$name"; then d=$((d + 1)); fi; done < "$REPO/ORDER"
+  say "chapter 8:    $d of $t"
+  if is_done 9-config; then say "settings:     applied"; else say "settings:     not yet"; fi
+}
+
+case $CMD in
+  build)
+    check_host
+    attach
+    say "started $(date +%H:%M), $JOBS processes. no more questions, you can leave it alone"
+    get_sources
+    if ! is_done chown-root; then cross_tools; fi
+    chroot_tools
+    base_system
+    configure_system
+    mount_boot
+    more_packages
+    build_kernel
+    get_firmware
+    boot_loader
+    status
+    sync
+    if [[ $KERNEL == own ]]; then say "everything except the kernel is ready. how to add yours: cat /root/OWN-KERNEL in the shell of: pmo-install enter"
+    elif [[ $LOADER == none ]]; then say "the system is ready, the boot loader is up to you. shell inside: pmo-install enter"
+    else say "PMO Linux is installed. take the live drive out and reboot"; fi
+    ;;
+  enter)
+    attach; [[ -x $LFS/usr/bin/bash ]] || die "nothing to enter yet, run pmo-install first"
+    is_done 7-files || die "chapter 6 isn't finished yet, run pmo-install"
+    kernfs; mount_boot; in_chroot /bin/bash --login
+    ;;
+  status) attach; status ;;
+  config)
+    attach; questions 0; save_config; rm -f "$STATE/done/9-config"
+    if is_done 8-cleanup; then kernfs; mkdir -p "$STATE/log"; configure_system
+    else say "saved. it will be applied when the build gets there"; fi
+    ;;
+esac

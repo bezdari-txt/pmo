@@ -1,0 +1,80 @@
+name=wpa-supplicant
+version=2.12.2
+url=https://w1.fi/releases/wpa_supplicant-$version.tar.gz
+md5=4c5bf0f27894f9c122afa6cb0aa76d82
+deps=(glibc libnl openssl readline pkgconf)
+
+build() {
+  cd wpa_supplicant
+  cat > .config << "EOF"
+CONFIG_BACKEND=file
+CONFIG_CTRL_IFACE=y
+CONFIG_DEBUG_FILE=y
+CONFIG_DEBUG_SYSLOG=y
+CONFIG_DEBUG_SYSLOG_FACILITY=LOG_DAEMON
+CONFIG_DRIVER_NL80211=y
+CONFIG_DRIVER_WIRED=y
+CONFIG_EAP_GTC=y
+CONFIG_EAP_MD5=y
+CONFIG_EAP_MSCHAPV2=y
+CONFIG_EAP_PEAP=y
+CONFIG_EAP_TLS=y
+CONFIG_EAP_TTLS=y
+CONFIG_IEEE8021X_EAPOL=y
+CONFIG_LIBNL32=y
+CONFIG_PKCS12=y
+CONFIG_READLINE=y
+CONFIG_SAE=y
+CONFIG_WPS=y
+CFLAGS += -I/usr/include/libnl3
+EOF
+  make BINDIR=/usr/sbin LIBDIR=/usr/lib
+}
+package() {
+  install -v -m755 wpa_cli wpa_passphrase wpa_supplicant "$PKGDIR"/usr/sbin/
+  for f in doc/docbook/wpa_supplicant.conf.5 doc/docbook/wpa_{cli,passphrase,supplicant}.8; do
+    if [ -f $f ]; then install -v -m644 $f "$PKGDIR"/usr/share/man/man${f##*.}/; fi
+  done
+  mkdir -p "$PKGDIR"/etc/init.d "$PKGDIR"/etc/conf.d
+  echo '# wi-fi interface, see: ip link. empty = the first one found' > "$PKGDIR"/etc/conf.d/wpa_supplicant
+  echo 'wifi_iface=""' >> "$PKGDIR"/etc/conf.d/wpa_supplicant
+  cat > "$PKGDIR"/etc/init.d/wpa_supplicant << "EOF"
+#!/sbin/openrc-run
+description="Wi-Fi: connects to the networks in /etc/wpa_supplicant.conf"
+command="/usr/sbin/wpa_supplicant"
+if [ -z "$wifi_iface" ]; then
+  for i in /sys/class/net/*/phy80211; do
+    if [ -e "$i" ]; then i=${i%/phy80211}; wifi_iface=${i##*/}; break; fi
+  done
+fi
+command_args="-i ${wifi_iface:-wlan0} -D nl80211 -c /etc/wpa_supplicant.conf -s"
+command_background="yes"
+pidfile="/run/wpa_supplicant.pid"
+required_files="/etc/wpa_supplicant.conf"
+
+depend() {
+  need localmount
+  after bootmisc udev-trigger
+  before dhcpcd
+}
+EOF
+  chmod 755 "$PKGDIR"/etc/init.d/wpa_supplicant
+  cat > "$PKGDIR"/usr/sbin/wifi-add << "EOF"
+#!/bin/bash
+# adds a WPA/WPA2 network and connects:  wifi-add
+set -euo pipefail
+conf=/etc/wpa_supplicant.conf
+(( EUID == 0 )) || { echo "root only"; exit 1; }
+read -r -p "network name (SSID): " ssid
+read -r -s -p "password: " pass; echo
+if [[ ! -f $conf ]]; then
+  ( umask 077; printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' > "$conf" )
+fi
+# only the derived key is stored, not the password itself
+new=$(wpa_passphrase "$ssid" "$pass") || { echo "$new"; exit 1; }
+sed '/#psk=/d' <<< "$new" >> "$conf"
+rc-update add wpa_supplicant default; rc-update add dhcpcd default
+rc-service wpa_supplicant restart; rc-service dhcpcd restart
+EOF
+  chmod 755 "$PKGDIR"/usr/sbin/wifi-add
+}

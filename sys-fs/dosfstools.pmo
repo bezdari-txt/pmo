@@ -1,0 +1,13 @@
+name=dosfstools
+version=4.2
+url=https://github.com/dosfstools/dosfstools/releases/download/v$version/dosfstools-$version.tar.gz
+md5=49c8e457327dc61efab5b115a27b087a
+deps=(glibc)
+
+build() {
+  ./configure --prefix=/usr --enable-compat-symlinks --docdir=/usr/share/doc/dosfstools-$version
+  make
+}
+package() {
+  make DESTDIR="$PKGDIR" install
+}

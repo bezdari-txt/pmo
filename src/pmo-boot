@@ -1,0 +1,38 @@
+#!/bin/bash
+# copies limine to the ESP and writes /boot/limine.conf for every /boot/vmlinuz-*, newest first.
+# run inside the installed system (or in pmo-chroot), and again after every new kernel.
+#   EXTRA="quiet" pmo-boot      more kernel parameters
+set -euo pipefail
+die() { echo "xxx $*" >&2; exit 1; }
+(( EUID == 0 )) || die "root only"
+mountpoint -q /boot || die "mount /boot first"
+read -r src fs < <(findmnt -nro SOURCE,FSTYPE /)
+sub=""; [[ $src == *\[* ]] && { sub=${src#*\[/}; sub=${sub%\]}; }
+dev=${src%%\[*}
+part=$(blkid -p -o value -s PART_ENTRY_UUID "$dev") || true
+[[ -n $part ]] || die "$dev is not a plain partition. without an initramfs the kernel can't mount it"
+shopt -s nullglob
+kernels=$(for k in /boot/vmlinuz-*; do echo "${k##*/vmlinuz-}"; done | sort -Vr)
+[[ -n $kernels ]] || die "no /boot/vmlinuz-*: install a kernel first"
+for v in $kernels; do
+  [[ -d /lib/modules/$v ]] || echo "note: no /lib/modules/$v, wi-fi and video won't work with this kernel"
+done
+efi=/usr/share/limine/BOOTX64.EFI; d=/boot/EFI/BOOT
+[[ -f $efi ]] || die "no $efi: pmo install limine"
+mkdir -p $d
+if ! cmp -s $efi $d/BOOTX64.EFI; then
+  [[ ! -f $d/BOOTX64.EFI ]] || cp $d/BOOTX64.EFI $d/LIMINE-OLD.EFI
+  cp $efi $d/BOOTX64.EFI.new; mv $d/BOOTX64.EFI.new $d/BOOTX64.EFI
+fi
+opts="root=PARTUUID=$part rootfstype=$fs rootwait${sub:+ rootflags=subvol=$sub} ro"
+entry() { printf '\n/%s\n  protocol: linux\n  path: boot():/vmlinuz-%s\n  cmdline: %s\n' "$1" "$2" "$3"; }
+{
+  echo "timeout: 5"
+  echo "interface_branding: PMO Linux"
+  for v in $kernels; do entry "PMO Linux ($v)" "$v" "$opts${EXTRA:+ $EXTRA}"; done
+  v=${kernels%%$'\n'*}
+  entry "PMO Linux rescue shell" "$v" "${opts% ro} rw init=/bin/bash"
+} > /boot/limine.conf.new
+[[ ! -f /boot/limine.conf ]] || cp /boot/limine.conf /boot/limine.conf.old
+mv /boot/limine.conf.new /boot/limine.conf
+echo ">>> /boot/limine.conf is ready: $(tr '\n' ' ' <<< "$kernels")"

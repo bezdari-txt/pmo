@@ -1,0 +1,29 @@
+#!/bin/bash
+# pmo-install: installs PMO Linux from any live Linux started in UEFI mode. everything is built
+# from source: an hour or two on a fast computer, most of a day on an old laptop.
+#
+#   bash pmo-install            start, or continue where it stopped
+#   bash pmo-install enter      shell inside the new system
+#   bash pmo-install status     what is done
+#   bash pmo-install config     answer the questions again (everything except the partitions)
+#
+# this is only the starter: it downloads the newest installer and recipes and runs them.
+#   PMO_REPO=/path/pmo  use a local copy instead
+set -euo pipefail
+VERSION=3
+die() { printf '\e[31mxxx\e[0m %s\n' "$*" >&2; exit 1; }
+case ${1:-} in ""|build|enter|status|config) ;; --version) echo "pmo-install $VERSION"; exit ;; *) sed -n '2,11s/^# \?//p' "$0"; exit 1 ;; esac
+(( EUID == 0 )) || die "root only: sudo bash $0"
+[[ $(uname -m) == x86_64 ]] || die "x86_64 only"
+[[ -d /sys/firmware/efi ]] || die "the computer was started in BIOS (legacy) mode, only UEFI works. choose the UEFI line in the boot menu"
+src=${PMO_REPO:-}
+if [[ -z $src ]]; then
+  command -v curl >/dev/null || die "curl is missing, install it first"
+  src=/tmp/pmo-main; new=$(mktemp -d /tmp/pmo-new.XXXXXX)
+  echo ">>> downloading the newest installer and recipes"
+  curl -fsSL --retry 3 https://github.com/bezdari-txt/pmo/archive/refs/heads/main.tar.gz | tar -xz -C "$new" --strip-components=1 \
+    || die "can't download, is there internet?"
+  rm -rf /tmp/pmo-main; mv "$new" /tmp/pmo-main
+fi
+[[ -f $src/installer/install.sh ]] || die "no installer in $src"
+exec bash "$src/installer/install.sh" "${1:-build}"

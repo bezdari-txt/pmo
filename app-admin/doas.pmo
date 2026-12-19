@@ -1,0 +1,17 @@
+# run commands as root with your own password, for users in the group wheel
+name=doas
+version=6.8.2
+url=https://github.com/Duncaen/OpenDoas/releases/download/v$version/opendoas-$version.tar.xz
+md5=3ca653c34ec87c0fe8a07ca5f78af35c
+deps=(glibc libxcrypt bison)
+
+build() {
+  ./configure --prefix=/usr --sysconfdir=/etc --without-pam --with-shadow --with-timestamp
+  make
+}
+package() {
+  make DESTDIR="$PKGDIR" install
+  mkdir -p "$PKGDIR"/etc
+  echo 'permit persist :wheel' > "$PKGDIR"/etc/doas.conf
+  chmod 600 "$PKGDIR"/etc/doas.conf
+}

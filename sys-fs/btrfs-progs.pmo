@@ -1,0 +1,11 @@
+name=btrfs-progs
+version=7.3
+url=https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v$version.tar.xz
+md5=1ff4adad92a982154a84a62d132d121f
+deps=(glibc lzo zlib zstd util-linux e2fsprogs udev)
+
+build() {
+  ./configure --prefix=/usr --disable-static --disable-documentation
+  make
+}
+package() { make DESTDIR="$PKGDIR" install; }

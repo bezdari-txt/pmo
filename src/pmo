@@ -1,0 +1,1247 @@
+#!/usr/bin/env bash
+# pmo — put me on. a tiny portage-ish package manager for Linux From Scratch.
+# bash recipes, DESTDIR installs, file tracking, dependencies,
+# plus tracking of plain "make install" runs.
+
+set -uo pipefail
+umask 022   # a stricter umask would leak into / and /usr through the merge
+
+PMO_VERSION=0.9.0
+
+# ---------- settings (override with environment variables) ----------
+PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
+PMO_RECIPES="${PMO_RECIPES:-/var/db/pmo/recipes}"          # recipe directory
+PMO_DB="${PMO_DB:-${PMO_ROOT%/}/var/lib/pmo/installed}"    # installed package database
+PMO_CACHE="${PMO_CACHE:-/var/cache/pmo/sources}"           # downloaded sources
+PMO_LOGS="${PMO_LOGS:-/var/log/pmo}"                       # build logs
+PMO_WORK="${PMO_WORK:-/tmp/pmo-work}"                      # build scratch space
+PMO_PKGS="${PMO_PKGS:-/var/cache/pmo/packages}"            # ready (already built) packages
+PMO_PACK="${PMO_PACK:-0}"                                  # 1 = save a ready package after every build
+PMO_BIN="${PMO_BIN:-0}"                                    # 1 = use ready packages instead of building
+PMO_JOBS="${PMO_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+PMO_TEST="${PMO_TEST:-0}"                                  # 1 = run check() from recipes
+# directories scanned by "pmo track" (relative to PMO_ROOT)
+PMO_TRACK_DIRS="${PMO_TRACK_DIRS:-usr etc opt var/lib}"
+PMO_STOP="${PMO_STOP:-0}"                                  # 1 = stop at the first failed package
+PMO_JOURNAL="${PMO_JOURNAL:-${PMO_DB%/*}/journal}"         # unfinished merges, for rollback
+PMO_KEPT="${PMO_KEPT:-${PMO_DB%/*}/kept-libs}"             # old libraries still in use: soname, path, package
+ASSUME_YES=0
+
+# ---------- output ----------
+if [[ -t 1 ]]; then
+  C_R=$'\e[31m' C_G=$'\e[32m' C_Y=$'\e[33m' C_B=$'\e[1;34m' C_D=$'\e[2m' C_0=$'\e[0m'
+else
+  C_R= C_G= C_Y= C_B= C_D= C_0=
+fi
+msg()  { printf '%s>>>%s %s\n' "$C_B" "$C_0" "$*"; }
+warn() { printf '%s!!!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()  { printf '%sxxx%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
+
+confirm() {
+  (( ASSUME_YES )) && return 0
+  local a
+  read -r -p "$1 [y/n] " a
+  [[ $a == [yY]* ]]
+}
+
+# without these the safety checks would silently pass, so refuse to work at all
+for t in awk cmp comm cp find grep mv readlink realpath sed sha256sum sort stat tar; do
+  command -v "$t" >/dev/null || die "'$t' not found, pmo can't work safely without it"
+done
+# packages pmo itself runs on
+PMO_NEEDS=" bash coreutils findutils gawk grep sed tar glibc "
+
+# ---------- recipes ----------
+# recipes live in category folders: $PMO_RECIPES/<category>/<name>.pmo
+# (a flat $PMO_RECIPES/<name>.pmo works too). packages are referred to by name;
+# "category/name" is accepted anywhere a name is.
+recipe_file() {
+  local n=${1##*/} f
+  for f in "$PMO_RECIPES/$1.pmo" "$PMO_RECIPES/$n.pmo" "$PMO_RECIPES"/*/"$n.pmo" "$PMO_RECIPES"/repos/*/*/"$n.pmo"; do
+    [[ -f $f ]] && { echo "$f"; return; }
+  done
+  echo "$PMO_RECIPES/$n.pmo"
+}
+recipe_exists() { [[ -f $(recipe_file "$1") ]]; }
+all_recipes() { find "$PMO_RECIPES" -name '*.pmo' -printf '%f\n' 2>/dev/null | sed 's/\.pmo$//' | sort -u; }
+recipe_category() { local f; f=$(recipe_file "$1"); f=${f%/*}; [[ $f == "${PMO_RECIPES%/}" ]] && echo "-" || echo "${f##*/}"; }
+
+# read a metadata variable from a recipe WITHOUT running it: planning and searching
+# must never execute recipe code. supports name=value, quotes, arrays (one item per
+# line or several on one line) and $name / $version / ${version} inside values.
+# arrays are printed one item per line.
+recipe_meta() {
+  awk -v want="$2" '
+    function subst(v) { gsub(/\$\{version\}|\$version/, ver, v); gsub(/\$\{name\}|\$name/, nam, v); return v }
+    function scalar(v,  q) {
+      q = substr(v, 1, 1)
+      if (q == "\"" || q == "\047") { v = substr(v, 2); sub(q ".*$", "", v) } else sub(/[ \t].*$/, "", v)
+      return q == "\047" ? v : subst(v)
+    }
+    function items(v,  q, t, i) {     # returns 1 when the closing ")" is seen
+      while (1) {
+        sub(/^[ \t]+/, "", v)
+        if (v == "" || v ~ /^#/) return 0
+        if (v ~ /^\)/) return 1
+        q = substr(v, 1, 1)
+        if (q == "\"" || q == "\047") {
+          v = substr(v, 2); i = index(v, q); if (!i) return 0
+          t = substr(v, 1, i - 1); v = substr(v, i + 1); if (q == "\"") t = subst(t)
+        } else { match(v, /^[^ \t)]+/); t = subst(substr(v, 1, RLENGTH)); v = substr(v, RLENGTH + 1) }
+        if (arr == want) out = out t "\n"
+      }
+    }
+    arr != "" { if (items($0)) arr = ""; next }
+    /^[a-zA-Z0-9_]+[ \t]*\(\)/ { infn = 1 }
+    infn { if ($0 ~ /^}/ || $0 ~ /}[ \t]*$/ && $0 ~ /^[a-zA-Z0-9_]+[ \t]*\(\)/) infn = 0; next }
+    match($0, /^[a-z0-9_]+=/) {
+      k = substr($0, 1, RLENGTH - 1); v = substr($0, RLENGTH + 1)
+      if (v ~ /^\(/) { arr = k; if (k == want) out = ""; if (items(substr(v, 2))) arr = ""; next }
+      v = scalar(v)
+      if (k == "version") ver = v
+      if (k == "name") nam = v
+      if (k == want) out = v "\n"
+    }
+    END { printf "%s", out }' "$1"
+}
+recipe_var() {
+  local f; f=$(recipe_file "$1")
+  [[ -f $f ]] || die "no recipe for '$1'"
+  recipe_meta "$f" "$2"
+}
+recipe_has() { grep -Eq "^$2[[:space:]]*\(\)" "$(recipe_file "$1")"; }
+
+installed_version() { [[ -f $PMO_DB/$1/version ]] && cat "$PMO_DB/$1/version"; }
+is_installed() { [[ -d $PMO_DB/$1 ]]; }
+origin() { [[ -f $PMO_DB/$1/origin ]] && cat "$PMO_DB/$1/origin"; }
+
+# deps from the saved copy of an installed package's recipe
+installed_deps() {
+  [[ -f $PMO_DB/$1/recipe ]] || return 0
+  recipe_meta "$PMO_DB/$1/recipe" deps | tr '\n' ' ' 
+}
+
+# ---------- dependencies: topological sort ----------
+declare -A _mark
+_order=()
+resolve() {
+  local p=$1 d
+  case "${_mark[$p]:-}" in
+    done) return 0 ;;
+    tmp)  die "dependency cycle at '$p'" ;;
+  esac
+  recipe_exists "$p" || die "no recipe for '$p'"
+  _mark[$p]=tmp
+  for d in $(recipe_var "$p" deps); do resolve "$d"; done
+  _mark[$p]=done
+  _order+=("$p")
+}
+
+# ---------- downloading ----------
+# fetch_url <url> <md5> <sha256> <package>  ->  prints the path of the cached file
+# a file lying directly in PMO_CACHE (e.g. /sources from the book) is used only when its
+# checksum matches. downloads go to PMO_CACHE/<package>/, so two different "v1.0.tar.gz"
+# never get mixed up.
+sum_ok() {   # <file> <md5> <sha256>
+  if [[ -n $3 ]]; then [[ $(sha256sum "$1" | cut -d' ' -f1) == "$3" ]]
+  elif [[ -n $2 ]]; then [[ $(md5sum "$1" | cut -d' ' -f1) == "$2" ]]
+  else return 1; fi
+}
+fetch_url() {
+  local url=$1 md5=$2 sha=$3 who=$4 file got kind
+  file="$PMO_CACHE/${url##*/}"
+  if [[ -f $file ]] && sum_ok "$file" "$md5" "$sha"; then echo "$file"; return 0; fi
+  mkdir -p "$PMO_CACHE/$who"
+  file="$PMO_CACHE/$who/${url##*/}"
+  if [[ ! -f $file ]]; then
+    msg "fetching $url" >&2
+    if [[ $url == file://* ]]; then
+      cp "${url#file://}" "$file.part" || return 1
+    else
+      curl -fL --retry 3 -o "$file.part" "$url" >&2 || return 1
+    fi
+    mv "$file.part" "$file"
+  fi
+  if [[ -n $sha || -n $md5 ]]; then
+    if ! sum_ok "$file" "$md5" "$sha"; then
+      kind=md5; [[ -n $sha ]] && kind=sha256
+      got=$("${kind}sum" "$file" | cut -d' ' -f1)
+      warn "$who: $kind mismatch! expected ${sha:-$md5}, got $got"; rm -f "$file"; return 1
+    fi
+  else
+    got=$(sha256sum "$file" | cut -d' ' -f1)
+    warn "$who: recipe has neither sha256 nor md5. downloaded file sha256=$got"
+    confirm "build without checksum verification?" >&2 || return 1
+  fi
+  echo "$file"
+}
+
+fetch() {
+  fetch_url "$(recipe_var "$1" url)" "$(recipe_var "$1" md5)" "$(recipe_var "$1" sha256)" "$1"
+}
+
+# extra recipe files (patches etc.): extra=("url md5" ...)
+fetch_extra() {
+  local p=$1 dest=$2 u m f
+  local -a lines; mapfile -t lines < <(recipe_var "$p" extra)
+  for f in "${lines[@]}"; do
+    [[ -n $f ]] || continue
+    read -r u m <<< "$f"
+    [[ -n $m ]] || { warn "$p: extra file $u has no md5"; return 1; }
+    f=$(fetch_url "$u" "$m" "" "$p") || return 1
+    cp "$f" "$dest/" || return 1
+  done
+}
+
+# ---------- paths, config files, rollback ----------
+# on LFS /lib, /bin, /sbin are symlinks into /usr: /lib/x and /usr/lib/x are one file.
+# canon_list rewrites a list of paths (stdin) to their real location inside PMO_ROOT.
+canon_list() {
+  local rr f d; rr=$(realpath -m "$PMO_ROOT"); rr=${rr%/}
+  local -A seen=()
+  while IFS= read -r f; do
+    d=${f%/*}
+    if [[ -z ${seen[x$d]+x} ]]; then
+      local r; r=$(realpath -m "$rr$d/")
+      [[ $r == "$rr"/* || $r == "$rr" ]] && seen[x$d]=${r#"$rr"} || seen[x$d]=$d
+      [[ ${seen[x$d]} == / ]] && seen[x$d]=""
+    fi
+    printf '%s/%s\n' "${seen[x$d]}" "${f##*/}"
+  done
+}
+
+# same for the staging dir: move $1/lib/* to $1/usr/lib when /lib is a symlink on the system
+canon_stage() {
+  local pkg=$1 rr d r again=1 f
+  rr=$(realpath -m "$PMO_ROOT"); rr=${rr%/}
+  while (( again )); do
+    again=0
+    while IFS= read -r -d '' d; do
+      [[ -L $rr/$d && -d $rr/$d ]] || continue
+      r=$(realpath "$rr/$d"); [[ $r == "$rr"/* ]] || continue
+      r=${r#"$rr"/}
+      while IFS= read -r -d '' f; do
+        [[ -d $pkg/$d/$f && ! -L $pkg/$d/$f ]] && continue
+        [[ -e $pkg/$r/$f || -L $pkg/$r/$f ]] && { echo "both /$d/$f and /$r/$f are in the package"; return 1; }
+      done < <(cd "$pkg/$d" && find . -mindepth 1 -print0)
+      mkdir -p "$pkg/$r" && cp -al "$pkg/$d/." "$pkg/$r/" && rm -rf "${pkg:?}/$d" || return 1
+      again=1; break
+    done < <(cd "$pkg" && find . -mindepth 1 -type d -printf '%P\0')
+  done
+}
+
+conf_hash() { [[ -f $PMO_DB/$1/conf ]] && awk -v f="$2" '{h=$1; sub(/^[^ ]+  /, "")} $0 == f {print h}' "$PMO_DB/$1/conf"; }
+file_hash() { sha256sum < "$1" | cut -d' ' -f1; }
+
+# user-edited file in /etc? (differs from what the package put there, or not ours at all)
+conf_edited() {   # <package> <path>
+  local t="${PMO_ROOT%/}$2"
+  [[ $2 == /etc/* && -f $t && ! -L $t ]] || return 1
+  [[ $(file_hash "$t") != "$(conf_hash "$1" "$2")" ]]
+}
+
+# put back the state from before an interrupted or failed merge
+rollback() {
+  local p=$1 j="$PMO_JOURNAL/$1" f
+  if [[ -f $j/ready ]]; then
+    while IFS= read -r f; do rm -f "${PMO_ROOT%/}$f"; done < "$j/created"
+    tar -C "$PMO_ROOT" --keep-directory-symlink --no-overwrite-dir -xpf "$j/old.tar" || { warn "rollback of $p failed, backup kept: $j/old.tar"; return 1; }
+    rm -rf "${PMO_DB:?}/$p" "${PMO_DB:?}/.$p.new"
+    [[ -d $j/db ]] && cp -a "$j/db" "$PMO_DB/$p"
+    if [[ -f $PMO_KEPT ]]; then grep -v $'\t'"$p\$" "$PMO_KEPT" > "$PMO_KEPT.new"; mv "$PMO_KEPT.new" "$PMO_KEPT"; fi
+    warn "$p: rolled back to the previous state"
+  fi
+  rm -rf "$j"
+}
+recover() {
+  local j
+  for j in "$PMO_JOURNAL"/*/; do
+    [[ -d $j ]] || continue
+    j=${j%/}; warn "found an interrupted install of ${j##*/}"
+    rollback "${j##*/}" || die "fix this by hand first"
+  done
+}
+# ---------- shared libraries ----------
+# every package remembers the names (sonames) of the libraries its programs were linked with,
+# in $PMO_DB/<package>/needed. so an update can tell that an old libfoo.so.1 is still in use.
+needed_of() {   # file list on stdin -> sonames these files need
+  grep -E '^(/usr)?/(s?bin|lib|lib64|libexec)/|^/opt/' \
+    | grep -vE '\.(a|h|hpp|py|pyc|pl|pm|pod|la|pc|o|ko|hwdb|rules|txt|html|mo|gz|bin)$' \
+    | while IFS= read -r f; do
+        [[ -f ${PMO_ROOT%/}$f && ! -L ${PMO_ROOT%/}$f ]] && printf '%s\n' "${PMO_ROOT%/}$f"
+      done \
+    | xargs -r -d '\n' readelf -d 2>/dev/null \
+    | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' | sort -u
+  return 0      # readelf complains about scripts, that's fine
+}
+index_needed() {   # packages installed by an older pmo have no index yet
+  local d todo=0
+  for d in "$PMO_DB"/*/; do [[ -d $d && ! -f $d/needed ]] && todo=1; done
+  (( todo )) || return 0
+  command -v readelf >/dev/null || return 1
+  msg "remembering which libraries the installed packages use (only once)" >&2
+  for d in "$PMO_DB"/*/; do
+    [[ -d $d && ! -f $d/needed ]] || continue
+    needed_of < "$d/files" > "$d/needed.new" && mv "$d/needed.new" "$d/needed"
+  done
+}
+# who needs this soname? prints packages, skipping those given after it
+users_of() {
+  local so=$1 f q; shift
+  while IFS= read -r f; do
+    q=${f%/needed}; q=${q##*/}
+    [[ " $* " == *" $q "* ]] || echo "$q"
+  done < <(grep -lFx -- "$so" "$PMO_DB"/*/needed 2>/dev/null)
+}
+# which of the files on stdin are libraries that somebody still uses? prints "soname<TAB>path"
+libs_in_use() {   # <package> <file with sonames the new version of it needs>
+  local p=$1 own=$2 f so t
+  while IFS= read -r f; do
+    so=${f##*/}
+    [[ $so =~ \.so(\.[0-9].*)?$ ]] || continue
+    # no readelf, no knowledge: better keep too much than break something
+    if command -v readelf >/dev/null; then
+      [[ -n $(users_of "$so" "$p") ]] || grep -qFx -- "$so" "$own" || continue
+    fi
+    printf '%s\t%s\n' "$so" "$f"
+    # libfoo.so.1 -> libfoo.so.1.2.3: the file behind the link has to stay too
+    while [[ -L ${PMO_ROOT%/}$f ]]; do
+      t=$(readlink "${PMO_ROOT%/}$f"); [[ $t == /* ]] || t=${f%/*}/$t
+      f=$(canon_list <<< "$t"); printf '%s\t%s\n' "$so" "$f"
+    done
+  done
+}
+# delete kept libraries nobody needs any more
+prune_kept() {
+  [[ -s $PMO_KEPT ]] || return 0
+  command -v readelf >/dev/null || return 0
+  local so f who
+  : > "$PMO_KEPT.new"
+  while IFS=$'\t' read -r so f who; do
+    [[ -n $(users_of "$so") ]] && printf '%s\t%s\t%s\n' "$so" "$f" "$who" >> "$PMO_KEPT.new"
+  done < "$PMO_KEPT"
+  while IFS=$'\t' read -r so f who; do
+    [[ $f == /*/*.so* ]] || continue                                  # only ever touch libraries
+    cut -f2 "$PMO_KEPT.new" | grep -qFx -- "$f" && continue
+    grep -qFx -- "$f" "$PMO_DB"/*/files 2>/dev/null && continue       # a package owns this path again
+    [[ -e ${PMO_ROOT%/}$f || -L ${PMO_ROOT%/}$f ]] || continue
+    rm -f "${PMO_ROOT%/}$f"; msg "old library $f is not needed any more, removed"
+  done < "$PMO_KEPT"
+  mv "$PMO_KEPT.new" "$PMO_KEPT"
+}
+# packages that have to be rebuilt: "package<TAB>reason"
+rebuild_list() {
+  index_needed || die "readelf not found (package binutils)"
+  local so f q v all
+  if [[ -s $PMO_KEPT ]]; then
+    while IFS= read -r so; do
+      for q in $(users_of "$so"); do printf '%s\tuses the old %s\n' "$q" "$so"; done
+    done < <(cut -f1 "$PMO_KEPT" | sort -u)
+  fi
+  # libraries that are gone completely
+  all=$( { cat "$PMO_DB"/*/files 2>/dev/null | sed 's|.*/||'
+           ls "${PMO_ROOT%/}"/usr/lib "${PMO_ROOT%/}"/usr/lib64 "${PMO_ROOT%/}"/lib64 2>/dev/null; } | sort -u)
+  while IFS= read -r so; do
+    for q in $(users_of "$so"); do printf '%s\t%s is missing\n' "$q" "$so"; done
+  done < <(cat "$PMO_DB"/*/needed 2>/dev/null | sort -u | comm -23 - <(echo "$all"))
+  # modules lying in the directory of an older python or perl
+  for v in python:/usr/lib/python perl:/usr/lib/perl5/; do
+    q=$(installed_version "${v%%:*}") || continue
+    q=$(cut -d. -f1,2 <<< "$q"); so=${v#*:}
+    for f in "$PMO_DB"/*/files; do
+      [[ ${f%/files} == */"${v%%:*}" ]] && continue
+      grep -E "^${so}[0-9]+\.[0-9]+/" "$f" 2>/dev/null | grep -qvF "$so$q/" || continue
+      f=${f%/files}; printf '%s\tmodules for an older %s\n' "${f##*/}" "${v%%:*}"
+    done
+  done
+}
+
+lock() {
+  mkdir -p "$PMO_DB" 2>/dev/null
+  [[ -w $PMO_DB && -w ${PMO_DB%/*} ]] || die "no rights to change the system. become root first: su -"
+  if command -v flock >/dev/null; then
+    exec 9> "${PMO_DB%/*}/lock"
+    flock -n 9 || die "another pmo is running"
+  fi
+}
+
+# ---------- ready packages ----------
+# <name>-<version>.pmo.tar.zst (or .gz): the files, plus .PMO/ with the recipe, version, config
+# checksums and the list of libraries it needs
+pkg_file() {   # <name> <version>
+  local f
+  for f in "$PMO_PKGS/$1-$2.pmo.tar".{zst,gz}; do [[ -f $f ]] && { echo "$f"; return 0; }; done
+  return 1
+}
+# there is a ready package, and it was built from the recipe we have now
+pkg_usable() {
+  local f v; v=$(recipe_var "$1" version)
+  f=$(pkg_file "$1" "$v") || return 1
+  tar -xOf "$f" .PMO/recipe 2>/dev/null | cmp -s - "$(recipe_file "$1")"
+}
+pkg_write() {   # <name> <version> <dir with .PMO> <tar arguments that add the files...>
+  local name=$1-$2 meta=$3 ext=gz z=gzip tmp; shift 3
+  command -v zstd >/dev/null && { ext=zst; z="zstd -q -T0"; }
+  mkdir -p "$PMO_PKGS" && tmp=$(mktemp "$PMO_PKGS/.$name.XXXXXX") || return 1
+  # .PMO goes first, so that it can be read without unpacking the rest
+  if tar --numeric-owner -cpf - -C "$meta" --owner=0 --group=0 .PMO > "$tmp.meta" \
+     && tar --numeric-owner -cpf "$tmp.data" "$@" \
+     && tar -Af "$tmp.meta" "$tmp.data" && $z < "$tmp.meta" > "$tmp"; then
+    chmod 644 "$tmp"; rm -f "$tmp.meta" "$tmp.data" "$PMO_PKGS/$name.pmo.tar".{gz,zst}
+    mv "$tmp" "$PMO_PKGS/$name.pmo.tar.$ext"
+  else
+    rm -f "$tmp" "$tmp.meta" "$tmp.data"; return 1
+  fi
+}
+
+# ---------- build and install one package ----------
+build_one() {
+  local p=$1 ver src work srcdir pkgdir log newlist oldlist conflicts recipe j f n skel d
+  recipe=$(recipe_file "$p")
+  ver=$(recipe_var "$p" version)
+  log="$PMO_LOGS/$p-$ver.log"
+  mkdir -p "$PMO_LOGS"
+  : > "$log"
+
+  work="$PMO_WORK/$p"; pkgdir="$work/pkg"
+  if [[ $PMO_BIN == 1 ]] && pkg_usable "$p"; then
+    src=$(pkg_file "$p" "$ver")
+    rm -rf "$work"; mkdir -p "$pkgdir"
+    msg "unpacking ready $p-$ver"
+    tar --numeric-owner -xpf "$src" -C "$pkgdir" >> "$log" 2>&1 || { echo "broken package $src" >> "$log"; return 1; }
+    rm -rf "${pkgdir:?}/.PMO"
+  else
+    compile || return 1
+  fi
+  install_stage
+}
+
+# the two halves of build_one, they use its variables
+compile() {
+  src=$(fetch "$p") || { echo "download/verification failed" >> "$log"; return 1; }
+
+  rm -rf "$work"; mkdir -p "$work/src" "$pkgdir"
+
+  msg "unpacking $p"
+  case $src in
+    *.ttf|*.otf|*.ttc|*.sh|*.py|*.AppImage) cp "$src" "$work/src/" ;;      # a single file, not an archive
+    *) tar -xf "$src" -C "$work/src" >> "$log" 2>&1 || return 1 ;;
+  esac
+  # a well-behaved tarball has a single top-level directory: step into it
+  srcdir="$work/src"
+  if [[ $(ls -A "$srcdir" | wc -l) -eq 1 && -d $srcdir/$(ls -A "$srcdir") ]]; then
+    srcdir="$srcdir/$(ls -A "$srcdir")"
+  fi
+  # patches go next to the sources: the book refers to them as ../file
+  fetch_extra "$p" "$work/src" >> "$log" 2>&1 || { warn "$p: failed to fetch extra files"; return 1; }
+
+  # staging mirrors the system layout: where /lib, /bin, /sbin are symlinks into /usr,
+  # they are symlinks in $PKGDIR too (openrc installs to /sbin and then looks in /usr/sbin)
+  local -a links=()
+  for d in bin sbin lib lib32 lib64; do
+    f=$(readlink "${PMO_ROOT%/}/$d") || continue
+    [[ $f == usr/* && $f != *..* ]] || continue
+    mkdir -p "$pkgdir/$f"; ln -s "$f" "$pkgdir/$d"; links+=("$d|$f")
+  done
+
+  # fs skeleton so "cp x $PKGDIR/usr/lib" doesn't fail; empty dirs are pruned later
+  skel=$(cd "$pkgdir" && mkdir -pv {etc,var/lib,usr/{bin,sbin,lib/pkgconfig,include,libexec,share/{man/man{1..8},doc,info,locale,pkgconfig}}} | sed "s/^[^']*'//; s/'\$//")
+
+  msg "building $p-$ver ${C_D}(log: $log)${C_0}"
+  # a separate bash process on purpose: inside "if build_one" bash ignores set -e,
+  # and a failed compile would be installed as if nothing happened
+  PKGDIR="$pkgdir" MAKEFLAGS="-j$PMO_JOBS" PMO_TEST="$PMO_TEST" bash -c '
+    set -e
+    deps=()
+    source "$1"
+    cd "$2"
+    if declare -F prepare >/dev/null; then prepare; fi
+    if declare -F build   >/dev/null; then build;   fi
+    if [[ $PMO_TEST == 1 ]] && declare -F check >/dev/null; then
+      echo ">>> check()"; check || echo "!!! tests failed (like the book says, some failures are expected)"
+    fi
+    package
+  ' pmo-build "$recipe" "$srcdir" >> "$log" 2>&1 9>&- < /dev/null || return 1
+
+  for d in "${links[@]}"; do
+    [[ -L $pkgdir/${d%|*} ]] && rm -f "$pkgdir/${d%|*}"
+    rmdir "$pkgdir/${d#*|}" 2>/dev/null
+  done
+
+  # shared files every package regenerates: they belong to nobody
+  rm -f "$pkgdir"/usr/share/info/dir "$pkgdir"/etc/ld.so.cache
+  find "$pkgdir" -name perllocal.pod -delete
+  # drop our own empty skeleton dirs, keep empty dirs the package made itself
+  while IFS= read -r d; do rmdir "$pkgdir/$d" 2>/dev/null; done < <(sort -r <<< "$skel")
+  return 0      # not the status of the last rmdir
+}
+
+install_stage() {
+  canon_stage "$pkgdir" >> "$log" 2>&1 || { warn "$p: the same file is installed through two paths"; return 1; }
+
+  # file list of the new package
+  newlist="$work/files"
+  ( cd "$pkgdir" && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\./|/|' | sort ) > "$newlist"
+  [[ -s $newlist ]] || { echo "package() installed nothing into \$PKGDIR" >> "$log"; return 1; }
+  # taken before config files are compared with the system: a saved package never holds user edits
+  if [[ $PMO_PACK == 1 ]] && ! pkg_usable "$p"; then
+    mkdir -p "$work/meta/.PMO"; cp "$recipe" "$work/meta/.PMO/recipe"; echo "$ver" > "$work/meta/.PMO/version"
+    pkg_write "$p" "$ver" "$work/meta" -C "$pkgdir" . 2>> "$log" || warn "$p: the ready package was not saved, see the log"
+  fi
+
+  oldlist="$work/files.old"; : > "$oldlist"
+  [[ -f $PMO_DB/$p/files ]] && canon_list < "$PMO_DB/$p/files" | sort -u > "$oldlist"
+
+  # conflicts: a file already owned by another package
+  conflicts=$(for f in "$PMO_DB"/*/files; do
+      [[ -f $f ]] || continue
+      local owner; owner=$(basename "$(dirname "$f")")
+      [[ $owner == "$p" ]] && continue
+      grep -Fxf "$newlist" "$f" | sed "s|\$|  (owned by $owner)|"
+    done)
+  if [[ -n $conflicts && ${PMO_TAKE:-0} == 1 ]]; then
+    # like the book does it: the later package wins and becomes the owner
+    warn "$p takes over files of other packages:"; echo "$conflicts" | head -5 >&2
+  elif [[ -n $conflicts ]]; then
+    { echo "file conflicts:"; echo "$conflicts"; } >> "$log"
+    warn "$p: file conflicts with other packages:"; echo "$conflicts" | head -5 >&2
+    return 1
+  fi
+
+  # config files: remember what the package ships, never overwrite what the user edited
+  : > "$work/conf"
+  while IFS= read -r f; do
+    [[ $f == /etc/* && -f $pkgdir$f && ! -L $pkgdir$f ]] || continue
+    n=$(file_hash "$pkgdir$f")
+    echo "$n  $f" >> "$work/conf"
+    if conf_edited "$p" "$f" && [[ $(file_hash "${PMO_ROOT%/}$f") != "$n" ]]; then
+      mv "$pkgdir$f" "$pkgdir$f.pmo-new"
+      warn "$f was edited, kept. new version: $f.pmo-new"
+    fi
+  done < "$newlist"
+  ( cd "$pkgdir" && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\./|/|' | sort ) > "$work/merge"
+
+  # a directory in the way of a file (or the reverse) can't be merged: find out now, not halfway
+  while IFS= read -r f; do
+    [[ -d ${PMO_ROOT%/}$f && ! -L ${PMO_ROOT%/}$f ]] && { warn "$p: $f is a directory on the system"; return 1; }
+  done < "$work/merge"
+
+  # journal: everything we are about to replace or delete
+  mkdir -p "$PMO_ROOT" "$PMO_DB"
+  j="$PMO_JOURNAL/$p"; rm -rf "$j"; mkdir -p "$j"
+  comm -23 "$oldlist" "$newlist" > "$work/stale"
+  : > "$j/created"; : > "$work/backup"; n=0
+  while IFS= read -r f; do
+    if [[ -e ${PMO_ROOT%/}$f || -L ${PMO_ROOT%/}$f ]]; then
+      echo ".$f" >> "$work/backup"
+    else
+      echo "$f" >> "$j/created"
+    fi
+  done < <(sort -u "$work/merge" "$work/stale")
+  n=$(sed 's/^\.//' "$work/backup" | sort | comm -23 - "$oldlist" | wc -l)
+  (( n )) && msg "$p replaces $n files nobody owned (normal while building LFS)"
+  tar -C "$PMO_ROOT" -cpf "$j/old.tar" --no-recursion --verbatim-files-from -T "$work/backup" >> "$log" 2>&1 \
+    || { warn "$p: can't back up old files"; rm -rf "$j"; return 1; }
+  [[ -d $PMO_DB/$p ]] && cp -a "$PMO_DB/$p" "$j/db"
+  sync "$j/old.tar" 2>/dev/null
+  : > "$j/ready"
+
+  # merge into the system; the old version is touched only after a successful build.
+  # one tar process for everything: when glibc replaces itself, no new program has to
+  # start with half of the old and half of the new libraries.
+  # --keep-directory-symlink: never replace /lib, /bin, /sbin symlinks with dirs
+  msg "installing $p-$ver into $PMO_ROOT"
+  if ! tar -C "$pkgdir" -cpf - . | tar -C "$PMO_ROOT" --keep-directory-symlink --no-overwrite-dir -xpf - >> "$log" 2>&1; then
+    rollback "$p"; return 1
+  fi
+
+  # remove files of the old version that are gone in the new one
+  needed_of < "$newlist" > "$work/needed"
+  index_needed
+  libs_in_use "$p" "$work/needed" < "$work/stale" | sort -u > "$work/kept"
+  while IFS= read -r f; do
+    if conf_edited "$p" "$f"; then warn "$f was edited, kept (the new version doesn't have it)"; continue; fi
+    cut -f2 "$work/kept" | grep -qFx -- "$f" && continue
+    rm -f "${PMO_ROOT%/}$f"
+  done < "$work/stale"
+  if [[ -s $work/kept ]]; then
+    sed "s/\$/\t$p/" "$work/kept" >> "$PMO_KEPT"; sort -u -o "$PMO_KEPT" "$PMO_KEPT"
+    warn "$p: old libraries kept, they are still in use: $(cut -f1 "$work/kept" | sort -u | tr '\n' ' ')"
+  fi
+
+  # database entry
+  d="$PMO_DB/.$p.new"; rm -rf "$d"; mkdir -p "$d"
+  cp "$newlist" "$d/files"; cp "$work/conf" "$d/conf"; cp "$recipe" "$d/recipe"
+  command -v readelf >/dev/null && cp "$work/needed" "$d/needed"
+  echo "$ver" > "$d/version"; date -Iseconds > "$d/installed_at"
+  rm -rf "${PMO_DB:?}/$p"; mv "$d" "$PMO_DB/$p" || { rollback "$p"; return 1; }
+  rm -rf "$j"
+  if [[ -n $conflicts ]]; then
+    for f in "$PMO_DB"/*/files; do
+      [[ $f == "$PMO_DB/$p/files" ]] && continue
+      grep -qFxf "$newlist" "$f" || continue
+      comm -23 <(sort -u "$f") <(sort -u "$newlist") > "$f.new" && mv "$f.new" "$f"
+    done
+  fi
+
+  prune_kept
+
+  # system actions after install (ldconfig, useradd...)
+  if [[ ${PMO_ROOT%/} == "" ]]; then
+    command -v ldconfig >/dev/null && ldconfig >> "$log" 2>&1
+    if recipe_has "$p" post_install; then
+      msg "post_install $p"
+      bash -c 'set -e; deps=(); source "$1"; post_install' pmo-post "$recipe" >> "$log" 2>&1 9>&- \
+        || warn "$p: post_install failed, check the log"
+    fi
+  elif recipe_has "$p" post_install; then
+    warn "$p: post_install skipped (PMO_ROOT=$PMO_ROOT is not the real root)"
+  fi
+  grep -q '^# optional/alternative commands from the book' "$recipe" \
+    && msg "the book has more steps for $p (config etc.), not run. see: pmo show $p"
+  rm -rf "$work"
+  return 0
+}
+
+# ---------- plan, confirm, run, summary ----------
+run_plan() {
+  local -a plan=("$@") ok=() failed=() skipped=() danger=() unchecked=()
+  local p d bad
+  declare -A broken=()
+
+  (( ${#plan[@]} )) || { msg "nothing to do, everything is up to date 😎"; return 0; }
+
+  echo
+  echo "${C_B}plan:${C_0}"
+  for p in "${plan[@]}"; do
+    local nv ov deps
+    nv=$(recipe_var "$p" version); ov=$(installed_version "$p" || true)
+    deps=$(recipe_var "$p" deps | tr '\n' ' '); deps=${deps% }
+    if [[ -z $ov ]]; then
+      printf '  %s[N]%s %-16s %s' "$C_G" "$C_0" "$p" "$nv"
+    elif [[ $ov == "$nv" ]]; then
+      printf '  %s[R]%s %-16s %s' "$C_Y" "$C_0" "$p" "$nv"
+    else
+      printf '  %s[U]%s %-16s %s -> %s' "$C_B" "$C_0" "$p" "$ov" "$nv"
+    fi
+    [[ -n $deps ]] && printf '  %s(deps: %s)%s' "$C_D" "$deps" "$C_0"
+    [[ $(recipe_var "$p" danger) == 1 ]] && { printf '  %s⚠ toolchain%s' "$C_R" "$C_0"; danger+=("$p"); }
+    [[ $PMO_BIN == 1 ]] && pkg_usable "$p" && printf '  %s[ready]%s' "$C_G" "$C_0"
+    grep -q '# pmo-check' "$(recipe_file "$p")" && { printf '  %s⚠ pmo-check%s' "$C_Y" "$C_0"; unchecked+=("$p"); }
+    echo
+  done
+  echo
+  if (( ${#unchecked[@]} )); then
+    warn "recipes ${unchecked[*]} have unreviewed lines (# pmo-check). see: pmo show <package>"
+  fi
+  confirm "continue?" || { echo "ok, cancelled"; return 0; }
+  if (( ${#danger[@]} )) && [[ ${PMO_ROOT%/} == "" ]]; then
+    warn "${danger[*]}: core system. a bad build/install can leave you without a working system."
+    warn "make a backup or snapshot if you haven't yet."
+    confirm "are you really sure?" || { echo "ok, cancelled"; return 0; }
+  fi
+
+  for p in "${plan[@]}"; do
+    bad=""
+    for d in $(recipe_var "$p" deps); do
+      [[ -n ${broken[$d]:-} ]] && bad=$d
+    done
+    if [[ $PMO_STOP == 1 && ${#failed[@]} -gt 0 ]]; then
+      skipped+=("$p"); continue
+    fi
+    if [[ -n $bad ]]; then
+      warn "$p skipped: dependency $bad failed"
+      skipped+=("$p"); broken[$p]=1; continue
+    fi
+    if build_one "$p"; then
+      ok+=("$p")
+    else
+      warn "$p failed, log: $PMO_LOGS/$p-$(recipe_var "$p" version).log"
+      failed+=("$p"); broken[$p]=1
+    fi
+  done
+
+  # summary
+  echo
+  echo "${C_B}summary:${C_0}"
+  for p in "${ok[@]}";      do echo "  ${C_G}✓${C_0} $p $(recipe_var "$p" version)"; done
+  for p in "${failed[@]}";  do echo "  ${C_R}✗${C_0} $p — log: $PMO_LOGS/$p-$(recipe_var "$p" version).log"; done
+  for p in "${skipped[@]}"; do echo "  ${C_Y}-${C_0} $p — skipped"; done
+  echo
+  if command -v readelf >/dev/null; then
+    d=$(rebuild_list 2>/dev/null | cut -f1 | sort -u | tr '\n' ' ')
+    [[ -n $d ]] && warn "built against old libraries, better rebuild: ${d% }   ->  pmo rebuild"
+  fi
+  local total=${#plan[@]} good=${#ok[@]}
+  if (( good == total )); then
+    echo "${C_G}all good, $good/$total built 🔥${C_0}"
+  elif (( good == 0 )); then
+    echo "${C_R}everything went to shit: 0/$total 💀${C_0}"; return 1
+  else
+    echo "${C_Y}$good/$total built, the rest went to shit 💀${C_0}"; return 1
+  fi
+}
+
+# ---------- commands ----------
+cmd_install() {
+  set -- "${@##*/}"
+  (( $# )) || die "install what? pmo install <package>"
+  local p; _order=(); _mark=()
+  for p in "$@"; do resolve "$p"; done
+  local -a plan=()
+  for p in "${_order[@]}"; do
+    # explicitly requested ones are always (re)built, deps only when missing
+    if [[ " $* " == *" $p "* ]] || ! is_installed "$p"; then plan+=("$p"); fi
+  done
+  run_plan "${plan[@]}"
+}
+
+cmd_update() {
+  local p v nv d; _order=(); _mark=()
+  for d in "$PMO_DB"/*/; do
+    [[ -d $d ]] || continue
+    p=$(basename "$d")
+    [[ $(origin "$p") == manual ]] && continue      # tracked "make install", no recipe
+    recipe_exists "$p" || { warn "$p is installed but has no recipe, skipping"; continue; }
+    resolve "$p"
+  done
+  local -a plan=()
+  for p in "${_order[@]}"; do
+    v=$(installed_version "$p" || true)
+    nv=$(recipe_var "$p" version)
+    [[ $v == "$nv" ]] && continue
+    if [[ -n $v && $(printf '%s\n%s\n' "$v" "$nv" | sort -V | tail -1) == "$v" ]]; then
+      warn "$p: recipe ($nv) is older than installed ($v), skipping. to downgrade: pmo install $p"; continue
+    fi
+    plan+=("$p")
+  done
+  run_plan "${plan[@]}"
+}
+
+cmd_remove() {
+  set -- "${@##*/}"
+  (( $# )) || die "remove what? pmo remove <package>"
+  local p q
+  for p in "$@"; do is_installed "$p" || die "$p is not installed"; done
+  for p in "$@"; do
+    for d in "$PMO_DB"/*/; do
+      q=$(basename "$d")
+      [[ " $* " == *" $q "* ]] && continue
+      [[ " $(installed_deps "$q") " == *" $p "* ]] && die "$p is needed by $q, remove that first"
+    done
+  done
+  for p in "$@"; do
+    [[ $(origin "$p") == adopted ]] && die "$p was adopted, pmo doesn't know its files. rebuild it with 'pmo install $p' first, then remove"
+  done
+  for p in "$@"; do
+    [[ ${PMO_REMOVE_CORE:-0} == 1 ]] && break
+    if [[ $PMO_NEEDS == *" $p "* || ( -f $PMO_DB/$p/recipe && $(recipe_meta "$PMO_DB/$p/recipe" danger) == 1 ) ]]; then
+      die "$p is a core package, removing it breaks the system. if you really mean it: PMO_REMOVE_CORE=1"
+    fi
+  done
+  if command -v readelf >/dev/null; then
+    index_needed
+    for p in "$@"; do
+      while IFS= read -r f; do
+        [[ $f =~ \.so(\.[0-9].*)?$ ]] || continue
+        q=$(users_of "${f##*/}" "$@" | tr '\n' ' ')
+        [[ -z $q ]] || die "$p has ${f##*/}, and these packages use it: ${q% }"
+      done < "$PMO_DB/$p/files"
+    done
+  fi
+  echo "will remove: $*"
+  confirm "sure?" || { echo "ok, cancelled"; return 0; }
+  for p in "$@"; do
+    while IFS= read -r f; do
+      if [[ -f $PMO_DB/$p/conf ]] && conf_edited "$p" "$f"; then warn "$f was edited, kept"; continue; fi
+      rm -f "${PMO_ROOT%/}$f"
+    done < "$PMO_DB/$p/files"
+    # clean up directories left empty by the package
+    sed 's|/[^/]*$||' "$PMO_DB/$p/files" | sort -ru | while read -r dir; do
+      while [[ -n $dir && $dir != / ]]; do
+        rmdir "${PMO_ROOT%/}$dir" 2>/dev/null || break
+        dir=${dir%/*}
+      done
+    done
+    rm -rf "${PMO_DB:?}/$p"
+    echo "  ${C_G}✓${C_0} $p removed"
+  done
+  prune_kept
+}
+
+# mark packages built by hand from the book as installed
+cmd_adopt() {
+  local -a pkgs=() p
+  if [[ ${1:-} == --all ]]; then
+    mapfile -t pkgs < <(all_recipes)
+  else
+    pkgs=("${@##*/}")
+  fi
+  (( ${#pkgs[@]} )) || die "pmo adopt <package...> or pmo adopt --all"
+  for p in "${pkgs[@]}"; do
+    recipe_exists "$p" || { warn "no recipe for $p"; continue; }
+    is_installed "$p" && { echo "  - $p is already in the database"; continue; }
+    mkdir -p "$PMO_DB/$p"
+    recipe_var "$p" version > "$PMO_DB/$p/version"
+    : > "$PMO_DB/$p/files"          # file list unknown until the first rebuild
+    cp "$(recipe_file "$p")" "$PMO_DB/$p/recipe"
+    echo adopted > "$PMO_DB/$p/origin"
+    echo "  ${C_G}✓${C_0} $p $(recipe_var "$p" version) adopted"
+  done
+}
+
+# ready packages from what is already installed: pmo pack <pkg...> | --all
+cmd_pack() {
+  local -a pkgs=("${@##*/}"); local p v f d m list n=0 bad=0 left
+  if [[ ${1:-} == --all ]]; then
+    pkgs=(); for d in "$PMO_DB"/*/; do [[ -d $d ]] && pkgs+=("$(basename "$d")"); done
+  fi
+  (( ${#pkgs[@]} )) || die "pmo pack <package...> or pmo pack --all"
+  mkdir -p "$PMO_PKGS" 2>/dev/null; [[ -w $PMO_PKGS ]] || die "can't write to $PMO_PKGS. become root first: su -"
+  for p in "${pkgs[@]}"; do
+    is_installed "$p" || { warn "$p is not installed"; bad=1; continue; }
+    if [[ -n $(origin "$p") || ! -s $PMO_DB/$p/files || ! -f $PMO_DB/$p/recipe ]]; then
+      warn "$p: not built by pmo, can't be packed"; bad=1; continue
+    fi
+    v=$(installed_version "$p")
+    m=$(mktemp -d /tmp/pmo-pack.XXXXXX); mkdir "$m/.PMO"; list=$m/list; left=""
+    cp "$PMO_DB/$p/recipe" "$m/.PMO/recipe"; echo "$v" > "$m/.PMO/version"
+    if f=$(pkg_file "$p" "$v") && tar -xOf "$f" .PMO/recipe 2>/dev/null | cmp -s - "$m/.PMO/recipe"; then
+      rm -rf "$m"; continue      # already saved
+    fi
+    while IFS= read -r f; do
+      if [[ ! -e ${PMO_ROOT%/}$f && ! -L ${PMO_ROOT%/}$f ]]; then echo "$f" >> "$m/lost"; continue; fi
+      # an edited config may hold passwords, and it isn't what the package ships
+      if conf_edited "$p" "$f"; then left+="$f "; continue; fi
+      echo ".$f" >> "$list"
+      d=${f%/*}; while [[ -n $d ]]; do echo ".$d"; d=${d%/*}; done >> "$m/dirs"
+    done < "$PMO_DB/$p/files"
+    if [[ -s $m/lost ]]; then
+      warn "$p: files are missing on the system ($(head -1 "$m/lost")...), not packed"; bad=1; rm -rf "$m"; continue
+    fi
+    if [[ ! -s $list ]]; then warn "$p: nothing to pack"; bad=1; rm -rf "$m"; continue; fi
+    sort -u "$m/dirs" > "$m/all"; sort -u "$list" >> "$m/all"
+    if pkg_write "$p" "$v" "$m" -C "$PMO_ROOT" --no-recursion --verbatim-files-from -T "$m/all"; then
+      echo "  ${C_G}✓${C_0} $p $v"; n=$((n + 1))
+      [[ -z $left ]] || warn "$p: edited config files are left out: $left"
+    else warn "$p: not packed"; bad=1; fi
+    rm -rf "$m"
+  done
+  msg "$n packages saved in $PMO_PKGS"
+  return $bad
+}
+
+# ---------- tracking plain "make install" ----------
+# files that many packages touch; never attribute them to one package
+TRACK_IGNORE='^/etc/ld\.so\.cache$|^/usr/share/info/dir$|^/usr/share/mime/|^/usr/share/icons/.*/icon-theme\.cache$|^/var/cache/|^/var/lib/pmo/|/__pycache__/|\.pyc$|^/etc/mtab$|^/etc/resolv\.conf$|^/usr/lib/locale/locale-archive$'
+
+# guess "name version" from the current directory, e.g. foo-1.2.3 -> "foo 1.2.3"
+guess_name() {
+  local base; base=$(basename "$PWD")
+  if [[ $base =~ ^(.+)-([0-9][0-9A-Za-z._+~-]*)$ ]]; then
+    echo "${BASH_REMATCH[1],,} ${BASH_REMATCH[2]}"
+  else
+    echo "${base,,} unknown"
+  fi
+}
+
+cmd_track() {
+  local name="" ver=""
+  while (( $# )); do
+    case $1 in
+      -n|--name)    name=$2; shift 2 ;;
+      -v|--version) ver=$2;  shift 2 ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  (( $# )) || die "usage: pmo track [-n name] [-v version] -- <install command>, e.g. pmo track -- make install"
+
+  local g; g=$(guess_name)
+  [[ -n $name ]] || name=${g% *}
+  [[ -n $ver  ]] || ver=${g#* }
+
+  # ctime instead of mtime: "install -p" / "cp -p" preserve mtime, but ctime always changes
+  local marker; marker=$(mktemp /tmp/pmo-track.XXXXXX)
+  trap 'rm -f "$marker"' RETURN
+  sleep 1   # make sure everything written by the command is strictly newer
+
+  "$@" 9>&-
+  local rc=$?
+  if (( rc != 0 )); then
+    warn "'$*' failed (exit $rc), nothing to remember"
+    return "$rc"
+  fi
+
+  local -a dirs=()
+  for d in $PMO_TRACK_DIRS; do [[ -d ${PMO_ROOT%/}/$d ]] && dirs+=("${PMO_ROOT%/}/$d"); done
+  local list; list=$(mktemp)
+  find "${dirs[@]}" -xdev \( -type f -o -type l \) -cnewer "$marker" 2>/dev/null \
+    | sed "s|^${PMO_ROOT%/}||" | grep -Ev "$TRACK_IGNORE" | sort -u > "$list"
+
+  local n; n=$(wc -l < "$list")
+  if (( n == 0 )); then
+    warn "no new or changed files found in: $PMO_TRACK_DIRS"
+    rm -f "$list"; return 0
+  fi
+
+  # files already owned by other packages: report, don't steal
+  local owned; owned=$(for f in "$PMO_DB"/*/files; do
+      [[ -f $f ]] || continue
+      local o; o=$(basename "$(dirname "$f")")
+      [[ $o == "$name" ]] && continue
+      grep -Fxf "$list" "$f" | sed "s|\$|  ($o)|"
+    done)
+
+  echo
+  echo "${C_B}installed/changed files: $n${C_0}"
+  head -20 "$list" | sed 's/^/  /'
+  (( n > 20 )) && echo "  ${C_D}... and $((n - 20)) more${C_0}"
+  if [[ -n $owned ]]; then
+    warn "some of them belong to other packages (they stay with their owners):"
+    echo "$owned" | head -10 | sed 's/^/  /' >&2
+  fi
+  echo
+
+  if ! confirm "remember package ${C_G}$name $ver${C_0}?"; then
+    local a
+    read -r -p "different name? (empty = don't remember): " a
+    [[ -n $a ]] || { echo "ok, not remembered"; rm -f "$list"; return 0; }
+    name=$a
+    read -r -p "version [$ver]: " a
+    [[ -n $a ]] && ver=$a
+  fi
+
+  # drop files owned by others
+  if [[ -n $owned ]]; then
+    sed 's/  (.*)$//' <<< "$owned" | grep -Fvxf - "$list" > "$list.2"; mv "$list.2" "$list"
+  fi
+
+  mkdir -p "$PMO_DB/$name"
+  # reinstall of the same name: keep the union, so nothing becomes ownerless
+  if [[ -f $PMO_DB/$name/files ]]; then
+    sort -u "$PMO_DB/$name/files" "$list" > "$list.2"; mv "$list.2" "$list"
+  fi
+  cp "$list" "$PMO_DB/$name/files"
+  command -v readelf >/dev/null && needed_of < "$list" > "$PMO_DB/$name/needed"
+  echo "$ver" > "$PMO_DB/$name/version"
+  echo manual > "$PMO_DB/$name/origin"
+  printf '%s\n' "cd $PWD && $*" > "$PMO_DB/$name/command"
+  date -Iseconds > "$PMO_DB/$name/installed_at"
+  rm -f "$list"
+  echo "  ${C_G}✓${C_0} $name $ver remembered ($(wc -l < "$PMO_DB/$name/files") files). remove it later with: pmo remove $name"
+}
+
+# a bash snippet that makes plain "make install" go through pmo track
+cmd_hook() {
+  cat <<'EOF'
+# pmo: ask to remember packages installed with "make install" / "ninja install"
+# add to ~/.bashrc (for root, since that's who runs make install):  eval "$(pmo hook)"
+# (dry runs and DESTDIR= staging installs are passed through untouched)
+_pmo_should_track() {
+  case " $* " in
+    *" -n "*|*" --dry-run "*|*" --just-print "*|*" DESTDIR="*) return 1 ;;
+    *" install "*|*" install-strip "*) [[ -z ${DESTDIR:-} ]] ;;
+    *) return 1 ;;
+  esac
+}
+make()  { if _pmo_should_track "$@"; then pmo track -- make "$@";  else command make "$@";  fi; }
+ninja() { if _pmo_should_track "$@"; then pmo track -- ninja "$@"; else command ninja "$@"; fi; }
+EOF
+}
+
+# search recipes by name or category: pmo search [word]
+cmd_search() {
+  local p c v mark
+  for p in $(all_recipes); do
+    c=$(recipe_category "$p")
+    [[ -z ${1:-} || $c/$p == *"$1"* ]] || continue
+    v=$(recipe_var "$p" version)
+    mark=""; is_installed "$p" && mark="  ${C_G}[installed $(installed_version "$p")]${C_0}"
+    printf '%-28s %s%s\n' "$c/$p" "$v" "$mark"
+  done
+}
+
+cmd_list() {
+  local d o
+  for d in "$PMO_DB"/*/; do
+    [[ -d $d ]] || continue
+    o=$( [[ -f $d/origin ]] && cat "$d/origin" )
+    printf '%-20s %s%s\n' "$(basename "$d")" "$(cat "$d/version")" "${o:+  ${C_D}($o)${C_0}}"
+  done
+}
+
+cmd_show() {
+  set -- "${@##*/}"
+  (( $# )) || die "pmo show <package>"
+  local f; f=$(recipe_file "$1")
+  if [[ -f $f ]]; then
+    echo "${C_D}# $f${C_0}"
+    cat "$f"
+  elif [[ $(origin "$1") == manual ]]; then
+    echo "${C_D}# tracked manual install, no recipe${C_0}"
+    cat "$PMO_DB/$1/command"
+  else
+    die "no recipe for '$1'"
+  fi
+  if is_installed "$1"; then echo; echo "${C_G}installed: $(installed_version "$1")${C_0}"; fi
+}
+
+cmd_info() {
+  set -- "${@##*/}"
+  (( $# )) || die "pmo info <package>"
+  local p=$1 v q d u=""
+  is_installed "$p" || recipe_exists "$p" || die "no package or recipe called '$p'"
+  v=$(installed_version "$p")
+  echo "${C_B}$p${C_0}"
+  if [[ -n $v ]]; then
+    q=$(origin "$p")
+    echo "  installed:   $v${q:+ ($q)}, $(cut -dT -f1 "$PMO_DB/$p/installed_at" 2>/dev/null)"
+    echo "  files:       $(wc -l < "$PMO_DB/$p/files"), $(sed "s|^|${PMO_ROOT%/}|" "$PMO_DB/$p/files" | tr '\n' '\0' | du -ch --files0-from=- 2>/dev/null | tail -1 | cut -f1)"
+  else
+    echo "  installed:   no"
+  fi
+  if recipe_exists "$p"; then
+    echo "  recipe:      $(recipe_var "$p" version)   $(recipe_file "$p")"
+    echo "  source:      $(recipe_var "$p" url)"
+    echo "  needs:       $(recipe_var "$p" deps | tr '\n' ' ')"
+  fi
+  for d in "$PMO_DB"/*/; do
+    [[ -d $d ]] || continue
+    q=$(basename "$d"); [[ " $(installed_deps "$q") " == *" $p "* ]] && u+="$q "
+  done
+  echo "  needed by:   ${u:-nobody}"
+}
+
+cmd_rebuild() {
+  local list p; list=$(rebuild_list | sort -u)
+  [[ -n $list ]] || { msg "nothing to rebuild, everything uses current libraries 😎"; return 0; }
+  echo "$list" | sed 's/^/  /'
+  [[ ${1:-} == check ]] && return 0
+  local -a pk=()
+  for p in $(cut -f1 <<< "$list" | sort -u); do
+    if recipe_exists "$p"; then pk+=("$p"); else warn "$p has no recipe, rebuild it by hand"; fi
+  done
+  (( ${#pk[@]} )) && cmd_install "${pk[@]}"
+}
+
+cmd_files() {
+  set -- "${@##*/}"
+  is_installed "${1:-}" || die "${1:-?} is not installed"
+  cat "$PMO_DB/$1/files"
+}
+
+cmd_owner() {
+  (( $# )) || die "pmo owner /path/to/file"
+  local hits; hits=$(grep -Flx -- "$1" "$PMO_DB"/*/files 2>/dev/null)
+  [[ -n $hits ]] || hits=$(grep -Flx -- "$(canon_list <<< "$1")" "$PMO_DB"/*/files 2>/dev/null)
+  [[ -n $hits ]] || { echo "nobody owns this file"; return 1; }
+  for h in $hits; do basename "$(dirname "$h")"; done
+}
+
+# a draft of a recipe from a link to the sources: pmo new <url> [name]
+cmd_new() {
+  (( $# )) || die "pmo new <link to the source archive> [name]"
+  local url=$1 name=${2:-} ver base d f sum kind build pkg prep="" deps="glibc" miss="" x owner out
+  [[ $url == https://* || $url == http://* || $url == file://* ]] || die "a link is expected"
+  # https://github.com/someone/foo -> its newest tag
+  if [[ $url =~ ^https://github\.com/([^/]+)/([^/]+)/?$ ]]; then
+    base=${BASH_REMATCH[2]%.git}; command -v git >/dev/null || die "git is needed for that"
+    x=$(git ls-remote --tags "$url" 2>/dev/null | sed -n 's|.*refs/tags/||p' | grep -E '^v?[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
+    [[ -n $x ]] || die "no version tags there, give a link to the archive itself"
+    url="https://github.com/${BASH_REMATCH[1]}/$base/archive/$x/$base-${x#v}.tar.gz"
+  fi
+  base=${url##*/}; base=${base%.t[gx]z}; base=${base%.tbz2}; base=${base%.tar.*}
+  if [[ $base =~ ^(.+)[-_]v?([0-9][0-9A-Za-z.+_-]*)$ ]]; then x=${BASH_REMATCH[1]} ver=${BASH_REMATCH[2]}
+  elif [[ $base =~ ^v?([0-9].*)$ && $url =~ github\.com/[^/]+/([^/]+)/ ]]; then x=${BASH_REMATCH[1]}; [[ $base =~ ^v?([0-9].*)$ ]]; ver=${BASH_REMATCH[1]}
+  else die "can't see the version in '$base'"; fi
+  name=${name:-$x}; name=${name,,}
+  [[ $name =~ ^[a-z0-9][a-z0-9+_.-]*$ ]] || die "strange package name '$name'"
+  recipe_exists "$name" && die "there is already a recipe: $(recipe_file "$name")"
+  d=$(mktemp -d /tmp/pmo-new.XXXXXX); f=$d/${url##*/}
+  msg "fetching $url"
+  if [[ $url == file://* ]]; then cp "${url#file://}" "$f"; else curl -fL -# --retry 3 -o "$f" "$url"; fi || { rm -rf "$d"; die "can't download it"; }
+  sum=$(sha256sum < "$f" | cut -d' ' -f1)
+  mkdir "$d/s"; tar -xf "$f" -C "$d/s" || { rm -rf "$d"; die "this is not an archive"; }
+  x=$d/s; [[ $(ls -A "$x" | wc -l) == 1 && -d $x/$(ls -A "$x") ]] && x="$x/$(ls -A "$x")"
+  pkg='  DESTDIR="$PKGDIR" ninja -C build install'
+  if [[ -f $x/meson.build ]]; then kind=meson; deps+=" meson ninja pkgconf"
+    build='  meson setup build --prefix=/usr --buildtype=release\n  ninja -C build'
+  elif [[ -f $x/CMakeLists.txt ]]; then kind=cmake; deps+=" cmake ninja pkgconf"
+    build='  cmake -B build -G Ninja -D CMAKE_BUILD_TYPE=Release -D CMAKE_INSTALL_PREFIX=/usr \\\n        -D CMAKE_INSTALL_LIBDIR=lib -D CMAKE_SKIP_INSTALL_RPATH=ON\n  cmake --build build'
+    pkg='  DESTDIR="$PKGDIR" cmake --install build'
+  elif [[ -f $x/configure ]]; then kind=configure; deps+=" pkgconf"
+    build='  ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --disable-static\n  make'
+    pkg='  make DESTDIR="$PKGDIR" install'
+  elif [[ -f $x/Cargo.toml ]]; then kind=rust; deps+=" rust ca-certificates"
+    build='  CARGO_HOME=$PWD/cargo-home cargo build --release --locked'
+    pkg='  install -vDm755 -t "$PKGDIR"/usr/bin target/release/'$name
+  elif [[ -f $x/pyproject.toml || -f $x/setup.py ]]; then kind=python; deps="python setuptools wheel"
+    build='  pip3 wheel -w dist --no-build-isolation --no-deps --no-cache-dir $PWD'
+    pkg='  pip3 install --no-index --no-user --no-deps --root="$PKGDIR" --prefix=/usr dist/*.whl'
+  elif [[ -f $x/Makefile || -f $x/makefile || -f $x/GNUmakefile ]]; then kind=make
+    build='  make PREFIX=/usr'; pkg='  make PREFIX=/usr DESTDIR="$PKGDIR" install'
+  else kind=unknown; build='  false   # write the commands here'; pkg='  false'; fi
+  # libraries it asks for, by the owner of the .pc file. optional ones get here too
+  while IFS= read -r m; do
+    owner=$(grep -lE "/pkgconfig/$(sed 's/[.+]/\\&/g' <<< "$m")\.pc\$" "$PMO_DB"/*/files 2>/dev/null | head -1)
+    if [[ -n $owner ]]; then owner=${owner%/files}; owner=${owner##*/}; [[ " $deps " == *" $owner "* ]] || deps+=" $owner"
+    else miss+="$m "; fi
+  done < <( { grep -rhoE --include=meson.build "dependency\('[A-Za-z0-9_.+-]+'" "$x" | sed "s/.*'\(.*\)'/\1/"
+              grep -hoE 'PKG_CHECK_MODULES\(\[?[A-Za-z0-9_]+\]?, *\[?[A-Za-z0-9_.+-]+' "$x/configure.ac" | sed 's/.*[[, ]//'
+              grep -rhE --include=CMakeLists.txt -A8 'pkg_(check|search)_module' "$x" | grep -oE '[a-z][A-Za-z0-9_.+-]+' | while read -r c; do [[ -n $(find "${PMO_ROOT%/}"/usr/{lib,share}/pkgconfig -name "$c.pc" 2>/dev/null) ]] && echo "$c"; done
+            } 2>/dev/null | grep -vxE 'threads|openmp|dl|m|rt' | sort -u)
+  out=$PMO_RECIPES/local; mkdir -p "$out" 2>/dev/null; [[ -w $out ]] || out=$PWD
+  out=$out/$name.pmo
+  { echo "# draft made by pmo new ($kind), look it over"
+    [[ -z $miss ]] || echo "# it also looks for these, nothing installed has them (they may be optional): $miss"
+    printf 'name=%s\nversion=%s\nurl=%s\nsha256=%s\ndeps=(%s)\n\nbuild() {\n%b\n}\npackage() {\n%s\n}\n' "$name" "$ver" "${url//"$ver"/\$version}" "$sum" "$deps" "$build" "$pkg"
+  } > "$out" || { rm -rf "$d"; die "can't write $out"; }
+  rm -rf "$d"
+  cat "$out"; echo; msg "saved: $out"
+  if [[ $out == "$PMO_RECIPES"/* ]]; then msg "look it over, then: pmo install $name"; else msg "to install, as root: mkdir -p $PMO_RECIPES/local; cp $name.pmo $PMO_RECIPES/local/"; fi
+}
+
+# upstream version check: a recipe may define latest()
+cmd_check() {
+  local f p cur new found=0
+  for p in $(all_recipes); do
+    f=$(recipe_file "$p")
+    recipe_has "$p" latest || continue
+    new=$(bash -c 'deps=(); source "$1"; latest' pmo-latest "$f" 2>/dev/null) || continue
+    [[ -n $new ]] || continue
+    cur=$(recipe_var "$p" version)
+    if [[ $new != "$cur" && $(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail -1) == "$new" ]]; then
+      printf '  %-16s %s -> %s%s%s\n' "$p" "$cur" "$C_G" "$new" "$C_0"; found=1
+    fi
+  done
+  (( found )) || msg "no new upstream versions found"
+}
+
+cmd_sync() {
+  if [[ -d $PMO_RECIPES/.git ]]; then
+    msg "updating recipes (git pull)"
+    [[ -w $PMO_RECIPES ]] || die "no rights to update the recipes. become root first: su -"
+    git -C "$PMO_RECIPES" pull --ff-only || die "git pull failed, the recipes are not updated"
+    local r
+    for r in "$PMO_RECIPES"/repos/*/; do
+      [[ -d $r/.git ]] || continue
+      r=${r%/}; msg "updating ${r##*/}"
+      git -C "$r" pull --ff-only || warn "${r##*/} is not updated"
+    done
+  else
+    warn "$PMO_RECIPES is not a git repository, nothing to sync"
+  fi
+  msg "checking upstream"
+  cmd_check
+}
+
+# more recipe repositories: pmo repo add <git link> | remove <name> | list
+# the main repository always wins when both have a recipe with the same name
+cmd_repo() {
+  local r=$PMO_RECIPES/repos n d
+  case ${1:-list} in
+    list)
+      echo "main   $(git -C "$PMO_RECIPES" remote get-url origin 2>/dev/null || echo "$PMO_RECIPES")"
+      for d in "$r"/*/; do [[ -d $d ]] && { d=${d%/}; echo "${d##*/}   $(git -C "$d" remote get-url origin 2>/dev/null)"; }; done; return 0 ;;
+    add)
+      [[ -n ${2:-} ]] || die "pmo repo add <link to a git repository>"
+      n=${2%/}; n=${n##*/}; n=${n%.git}
+      [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "strange name '$n'"
+      [[ ! -e $r/$n ]] || die "$n is already added"
+      mkdir -p "$r" 2>/dev/null; [[ -w $r ]] || die "no rights to change the recipes. become root first: su -"
+      warn "recipes run as root. add only repositories you trust: $2"
+      confirm "add $n?" || { echo "ok, cancelled"; return 0; }
+      git clone "$2" "$r/$n" || die "git clone failed"
+      msg "$n added, $(find "$r/$n" -name '*.pmo' | wc -l) recipes" ;;
+    remove|rm)
+      [[ ${2:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -d $r/$2 ]] || die "no such repository: ${2:-?}"
+      confirm "remove the recipes of $2? installed packages stay" || { echo "ok, cancelled"; return 0; }
+      rm -rf "${r:?}/$2" && msg "$2 removed" ;;
+    *) die "pmo repo add <link> | remove <name> | list" ;;
+  esac
+}
+
+usage() {
+  cat <<EOF
+pmo $PMO_VERSION — put me on 🔥
+
+  pmo install <pkg...>       build and install (with dependencies)
+  pmo remove  <pkg...>       remove
+  pmo update                 update everything whose recipe has a new version (or: upgrade)
+  pmo rebuild [check]        rebuild packages that still use old libraries (check = only show)
+  pmo sync                   git pull recipes + check upstream
+  pmo repo [add|remove|list] more recipe repositories, for example pmo-extra
+  pmo check                  which packages have new upstream versions
+  pmo pack <pkg...|--all>    save installed packages as ready ones, to install without building
+  pmo adopt <pkg|--all>      take over packages you built by hand from the book
+  pmo track [-n name] [-v version] -- <cmd>
+                             run an install command (e.g. make install) and
+                             offer to remember the files it installed
+  pmo hook                   print a bash snippet: plain "make install" goes through track
+  pmo new <url> [name]       draft a recipe from a source archive or a github project
+  pmo search [word]          list available recipes (category/name version)
+  pmo list                   installed packages
+  pmo info <pkg>             version, size, what it needs and who needs it
+  pmo show <pkg>             show a recipe
+  pmo files <pkg>            files of a package
+  pmo owner <file>           which package owns a file
+
+  -x, --stop                 stop at the first failed package
+  -y, --yes                  don't ask for confirmation
+  -b, --bin                  use ready packages where they match the recipe, build the rest
+
+env: PMO_ROOT PMO_RECIPES PMO_DB PMO_CACHE PMO_LOGS PMO_WORK PMO_JOBS
+     PMO_PKGS          where ready packages are (/var/cache/pmo/packages)
+     PMO_PACK=1        save a ready package after every build
+     PMO_TEST=1        run tests from recipes (check)
+     PMO_REMOVE_CORE=1 allow removing core packages
+     PMO_TAKE=1        on a file conflict take the file from the other package
+     PMO_TRACK_DIRS    dirs scanned by track (default: "usr etc opt var/lib")
+EOF
+}
+
+# ---------- main ----------
+# -y/--yes only before the command for track, so it doesn't eat flags of the tracked command
+args=()
+cmd_seen=0
+for a in "$@"; do
+  if (( !cmd_seen )) && [[ $a == -y || $a == --yes ]]; then
+    ASSUME_YES=1
+  elif (( !cmd_seen )) && [[ $a == -x || $a == --stop ]]; then
+    PMO_STOP=1
+  elif (( !cmd_seen )) && [[ $a == -b || $a == --bin ]]; then
+    PMO_BIN=1
+  else
+    args+=("$a")
+    [[ $a == track ]] && cmd_seen=1
+  fi
+done
+set -- "${args[@]+"${args[@]}"}"
+
+cmd=${1:-help}; shift || true
+case $cmd in
+  install|i|remove|rm|adopt|track|update|upgrade|up|rebuild|pack) lock; recover ;;
+esac
+case $cmd in
+  install|i) cmd_install "$@" ;;
+  remove|rm) cmd_remove "$@" ;;
+  pack)      cmd_pack "$@" ;;
+  adopt)     cmd_adopt "$@" ;;
+  track)     cmd_track "$@" ;;
+  hook)      cmd_hook ;;
+  update|upgrade|up) cmd_update ;;
+  rebuild)   cmd_rebuild "$@" ;;
+  info)      cmd_info "$@" ;;
+  sync)      cmd_sync ;;
+  check)     cmd_check ;;
+  list|ls)   cmd_list ;;
+  search|s)  cmd_search "$@" ;;
+  repo)      cmd_repo "$@" ;;
+  new)       cmd_new "$@" ;;
+  show)      cmd_show "$@" ;;
+  files)     cmd_files "$@" ;;
+  owner)     cmd_owner "$@" ;;
+  help|-h|--help) usage ;;
+  *) die "unknown command '$cmd', see pmo help" ;;
+esac

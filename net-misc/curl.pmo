@@ -1,0 +1,13 @@
+name=curl
+version=8.24.0
+url=https://curl.se/download/curl-$version.tar.xz
+md5=ca72172ff882c04afed32a4caf99c28a
+deps=(glibc openssl zlib zstd ca-certificates pkgconf)
+
+build() {
+  # no libpsl yet: fine for downloads, add it before using cookies from many sites
+  ./configure --prefix=/usr --disable-static --with-openssl \
+              --with-ca-bundle=/etc/ssl/cert.pem --without-ca-path --without-libpsl
+  make
+}
+package() { make DESTDIR="$PKGDIR" install; }
