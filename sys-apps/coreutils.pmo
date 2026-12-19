@@ -7,7 +7,7 @@ md5=d7451ac748c319e6e1bc30e9ec63956c
 sha256=
 deps=(glibc binutils gmp libcap gcc sed gettext grep bash perl autoconf automake openssl)
 extra=(
-  "https://www.linuxfromscratch.org/patches/downloads/coreutils-9.12-i18n-1.patch e776ce5c8e03e065dc07dc6f20ab65e9"
+  "https://www.linuxfromscratch.org/patches/downloads/coreutils/coreutils-9.12-i18n-1.patch e776ce5c8e03e065dc07dc6f20ab65e9"
 )
 danger=1   # toolchain/core: a bad update can break the system
 

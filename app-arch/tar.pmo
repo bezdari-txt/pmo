@@ -7,7 +7,7 @@ md5=a2d8042658cfd8ea939e6d911eaf4152
 sha256=
 deps=(glibc binutils attr acl gcc sed gettext bison grep bash inetutils coreutils make)
 extra=(
-  "https://www.linuxfromscratch.org/patches/downloads/tar-1.35-acl_fix-1.patch dbab49e317105539611866dac5dd54f6"
+  "https://www.linuxfromscratch.org/patches/downloads/tar/tar-1.35-acl_fix-1.patch dbab49e317105539611866dac5dd54f6"
 )
 
 prepare() {

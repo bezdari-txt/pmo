@@ -7,8 +7,8 @@ md5=7677da43ef759c68e005f5d4c37986a6
 sha256=
 deps=()
 extra=(
-  "https://www.linuxfromscratch.org/patches/downloads/glibc-2.44-upstream_fixes-5.patch 52a3369f796e8b47d085cd14338352a5"
-  "https://www.linuxfromscratch.org/patches/downloads/glibc-fhs-1.patch 9a5997c3452909b1769918c759eff8a2"
+  "https://www.linuxfromscratch.org/patches/downloads/glibc/glibc-2.44-upstream_fixes-5.patch 52a3369f796e8b47d085cd14338352a5"
+  "https://www.linuxfromscratch.org/patches/downloads/glibc/glibc-fhs-1.patch 9a5997c3452909b1769918c759eff8a2"
   "https://www.iana.org/time-zones/repository/releases/tzdata2026f.tar.gz 573f4cf01bdcdbf0eda06876db101397"
 )
 danger=1   # toolchain/core: a bad update can break the system

@@ -7,7 +7,7 @@ md5=837e7895fae3d8bb33643acb974e2c07
 sha256=
 deps=(meson ninja)
 extra=(
-  "https://www.linuxfromscratch.org/patches/downloads/openrc-0.63.3-lock-1.patch 8f469b5cb5136d6cac7482d80278a952"
+  "https://www.linuxfromscratch.org/glfs/view/dev/download/openrc/openrc-0.63.3-lock-1.patch 8f469b5cb5136d6cac7482d80278a952"
 )
 danger=1   # toolchain/core: a bad update can break the system
 

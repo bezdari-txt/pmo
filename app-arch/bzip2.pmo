@@ -7,7 +7,7 @@ md5=67e051268d0c475ea773822f7500d0e5
 sha256=
 deps=(glibc)
 extra=(
-  "https://www.linuxfromscratch.org/patches/downloads/bzip2-1.0.8-install_docs-1.patch 6a5ac7e89b791aae556de0f745916f7f"
+  "https://www.linuxfromscratch.org/patches/downloads/bzip2/bzip2-1.0.8-install_docs-1.patch 6a5ac7e89b791aae556de0f745916f7f"
 )
 
 prepare() {
