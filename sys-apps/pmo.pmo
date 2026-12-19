@@ -1,8 +1,8 @@
 # pmo itself
 name=pmo
-version=0.13.0
-url=file:///var/db/pmo/recipes/files/pmo-0.13.0.tar.gz
-sha256=533961a4080d60b3c5d176c1ed6c3686908c61833db65e8579b2d9622535570d
+version=0.14.0
+url=file:///var/db/pmo/recipes/files/pmo-0.14.0.tar.gz
+sha256=57c8b87aa3d197c2b3ff2cfa918c592d566c6444dab8f53906cc2b28f59b6042
 deps=(bash coreutils findutils gawk grep sed tar binutils)
 
 package() {

@@ -44,7 +44,7 @@ LFS_TGT=x86_64-lfs-linux-gnu
 mem=$(awk '/MemTotal/ {print int($2 / 1572864)}' /proc/meminfo)     # 1.5 GB per compiler process
 AUTO_JOBS=$(( mem < 1 ? 1 : mem < $(nproc) ? mem : $(nproc) ))
 TOP=/mnt/.pmo-top
-CONF=$TOP/bootstrap.conf          # outside of the system and its snapshots, root only
+CONF=$TOP/bootstrap.conf          # outside of the system and its snapshots, root only. see conf_place
 
 # ---------- host checks ----------
 is_live() { [[ -d /run/casper || -d /cdrom/casper || -d /run/live || -d /run/archiso || $(findmnt -no FSTYPE /) =~ ^(overlay|aufs|tmpfs|squashfs)$ || ${PMO_FAKE_LIVE:-} == 1 ]]; }
@@ -88,9 +88,9 @@ check_host() {
 }
 
 # ---------- questions ----------
-CONF_KEYS="HOSTNAME_ USER_ ROOT_HASH USER_HASH TZ_ LANG_ KEYMAP_ FONT_ ESP_MB SWAP_GB ROOT_GB CRYPT COMPRESS SPLIT_HOME JOBS TESTS INIT LOADER KERNEL KVER FIRMWARE EXTRA MODE EDITOR_ KEDIT CFLAGS_ PACKAGES SERVICES GROUPS_"
+CONF_KEYS="HOSTNAME_ USER_ ROOT_HASH USER_HASH TZ_ LANG_ KEYMAP_ FONT_ ESP_MB SWAP_GB ROOT_GB FS CRYPT COMPRESS SPLIT_HOME JOBS TESTS INIT LOADER KERNEL KVER FIRMWARE EXTRA MODE EDITOR_ KEDIT CFLAGS_ PACKAGES SERVICES GROUPS_"
 HOSTNAME_=pmo USER_="" ROOT_HASH="" USER_HASH="" TZ_="" LANG_=en_US.UTF-8 KEYMAP_=us FONT_=""
-ESP_MB=1024 SWAP_GB="" ROOT_GB=0 CRYPT=0 COMPRESS=1 SPLIT_HOME=1 JOBS=$AUTO_JOBS TESTS=0
+ESP_MB=1024 SWAP_GB="" ROOT_GB=0 FS=btrfs CRYPT=0 COMPRESS=1 SPLIT_HOME=1 JOBS=$AUTO_JOBS TESTS=0
 INIT="" LOADER="" KERNEL="" KVER="" FIRMWARE=1 EXTRA=""
 MODE="" EDITOR_=nano KEDIT=0 CFLAGS_="" PACKAGES="doas" SERVICES="dhcpcd" GROUPS_=wheel,audio,video,input
 LOADERS="limine none"
@@ -160,6 +160,9 @@ questions() {   # <1 = also ask about partitions>
         section "Disk"
         ask SWAP_GB "swap partition, GB (0 = none, RAM is $ram GB, hibernation needs at least that much)" "$SWAP_GB" '0|[1-9][0-9]{0,2}' "a whole number"
         ask ROOT_GB "PMO Linux partition, GB (0 = all the remaining space)" "$ROOT_GB" '0|[3-9][0-9]|[1-9][0-9]{2,4}' "0, or at least 30"
+        HELP[btrfs]="snapshots, compression. going back after a bad update"; HELP[ext4]="the plain old one, nothing extra"
+        HELP[xfs]="fast with big files, can't shrink"; HELP[f2fs]="made for SSD and flash drives"
+        ask FS "file system" "$FS" 'btrfs|ext4|xfs|f2fs' "btrfs, ext4, xfs or f2fs"
         ask_yes CRYPT "encrypt the disk (asks for a passphrase at every start, no hibernation)" "$CRYPT"
         if [[ $CRYPT == 1 ]]; then ask_passphrase; fi
       fi
@@ -211,7 +214,8 @@ show_config() {
   if [[ $1 == 1 ]]; then
     local root="all the rest" c=off h="inside the system"
     [[ $ROOT_GB == 0 ]] || root="$ROOT_GB GB"; [[ $COMPRESS == 0 ]] || c=zstd; [[ $SPLIT_HOME == 0 ]] || h="own subvolume"
-    echo "  disk      boot $ESP_MB MB, system $root, swap $SWAP_GB GB, compression $c, /home: $h"
+    if [[ $FS == btrfs ]]; then c=", compression $c, /home: $h"; else c=""; fi
+    echo "  disk      boot $ESP_MB MB, system $root, $FS$c, swap $SWAP_GB GB"
     echo "  encrypted $( [[ $CRYPT == 1 ]] && echo "yes, LUKS2. a forgotten passphrase = no data" || echo no )"
   fi
   echo "  boot      $INIT, kernel $KERNEL$( [[ $KERNEL == own ]] || echo " $KVER"), $LOADER"
@@ -296,6 +300,7 @@ choose_and_erase() {
   bad=$(disk_problem "$d"); [[ -z $bad ]] || die "$d: $bad"
   layout_problem "$d"
   if [[ $CRYPT == 1 ]]; then need_cryptsetup; fi
+  need_mkfs
   echo; printf '\e[1;31mEVERYTHING on %s will be erased:\e[0m\n' "$d"
   lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL "$d"
   echo "there is no way back."
@@ -318,6 +323,24 @@ layout_problem() {
 }
 # 1 = boot (ESP), 2 = system, 3 = swap. the system gets 64 MB less than its partition:
 # room for a LUKS2 header later. with encryption swap is a file inside, so there is no partition 3
+# tools that the live system may lack
+need_mkfs() {
+  local p=""
+  command -v "mkfs.$FS" >/dev/null && return
+  case $FS in xfs) p=xfsprogs ;; f2fs) p=f2fs-tools ;; ext4) p=e2fsprogs ;; *) p=btrfs-progs ;; esac
+  say "installing $p into the live session"
+  if command -v apt-get >/dev/null; then apt-get install -y -q $p >/dev/null 2>&1 || true
+  elif command -v pacman >/dev/null; then pacman -S --noconfirm --needed $p >/dev/null 2>&1 || true; fi
+  command -v "mkfs.$FS" >/dev/null || die "no mkfs.$FS in this live system, install $p and start again. nothing was changed"
+}
+make_fs() {   # <device> [size in bytes, only for btrfs]
+  case $FS in
+    btrfs) mkfs.btrfs -q -f -L PMO-ROOT ${2:+-b "$2"} "$1" ;;
+    ext4)  mkfs.ext4 -q -F -L PMO-ROOT "$1" ;;
+    xfs)   mkfs.xfs -q -f -L PMO-ROOT "$1" ;;
+    f2fs)  mkfs.f2fs -q -f -l PMO-ROOT -O extra_attr,inode_checksum,sb_checksum "$1" >/dev/null ;;
+  esac
+}
 partition_disk() {
   local d=$1 mb root size swap=$SWAP_GB
   if [[ $CRYPT == 1 ]]; then swap=0; fi
@@ -343,10 +366,8 @@ partition_disk() {
     # discards: an SSD stays fast. someone with the disk in hands can see which blocks are free, not what is in the others
     printf %s "$PASSPHRASE" | cryptsetup open --allow-discards --persistent --key-file - "$ROOTDEV" "${CRYPTDEV##*/}"
     PASSPHRASE="" ROOTDEV=$CRYPTDEV
-    mkfs.btrfs -q -f -L PMO-ROOT "$ROOTDEV"
-  else
-    mkfs.btrfs -q -f -L PMO-ROOT -b $(( (size / 1048576 - 64) * 1048576 )) "$ROOTDEV"
-  fi
+    make_fs "$ROOTDEV"
+  else make_fs "$ROOTDEV" $(( (size / 1048576 - 64) * 1048576 )); fi
 }
 
 # ---------- image file instead of a disk (IMG=...) ----------
@@ -362,7 +383,7 @@ attach_image() {
   LOOP=$(losetup -j "$IMG" | head -1 | cut -d: -f1)      # never attach one image twice
   if [[ -z $LOOP ]]; then LOOP=$(losetup -fP --show "$IMG"); fi
   if [[ $(blkid -p -o value -s PTTYPE "$LOOP" || true) != gpt ]]; then
-    questions 1; layout_problem "$LOOP"; if [[ $CRYPT == 1 ]]; then need_cryptsetup; fi; partition_disk "$LOOP"
+    questions 1; layout_problem "$LOOP"; if [[ $CRYPT == 1 ]]; then need_cryptsetup; fi; need_mkfs; partition_disk "$LOOP"
   else
     settle_parts "$LOOP"; ROOTDEV=${LOOP}p2
     if [[ $(blkid -p -o value -s TYPE "$ROOTDEV") == crypto_LUKS ]]; then open_crypt "$ROOTDEV"; ROOTDEV=$CRYPTDEV; fi
@@ -382,7 +403,9 @@ attach() {
       [[ $c != *$'\n'* ]] || die "several PMO-CRYPT partitions: ${c//$'\n'/ }"
       open_crypt "$c"; ROOTDEV=$CRYPTDEV
       # stopped right between the encryption and the file system
-      if [[ -z $(blkid -p -o value -s TYPE "$ROOTDEV" || true) ]]; then mkfs.btrfs -q -L PMO-ROOT "$ROOTDEV"; fi
+      if [[ -z $(blkid -p -o value -s TYPE "$ROOTDEV" || true) ]]; then
+        warn "the file system wasn't made yet. it is going to be $FS"; need_mkfs; make_fs "$ROOTDEV"
+      fi
     fi
     if [[ -z $ROOTDEV ]]; then
       [[ $CMD == build ]] || die "no PMO-ROOT partition found, run pmo-install first"
@@ -391,7 +414,13 @@ attach() {
     else say "found PMO-ROOT on $ROOTDEV, continuing there (nothing is erased)"; fi
   fi
   mkdir -p "$TOP" "$LFS"
-  mount -t btrfs "$ROOTDEV" "$TOP"
+  FS=$(blkid -p -o value -s TYPE "$ROOTDEV")
+  case $FS in btrfs|ext4|xfs|f2fs) ;; *) die "$ROOTDEV: file system '$FS' is not supported" ;; esac
+  mount -t "$FS" "$ROOTDEV" "$TOP"
+  # only btrfs has a place outside of the system. elsewhere the settings live in the directory of the installer
+  if [[ $FS != btrfs ]]; then
+    ( umask 022; mkdir -p "$TOP/var/lib/pmo-bootstrap" ); CONF=$TOP/var/lib/pmo-bootstrap/bootstrap.conf
+  fi
   if [[ -n $USER_ ]]; then save_config                     # just answered
   elif [[ -f $CONF ]]; then
     load_config
@@ -399,18 +428,20 @@ attach() {
     if [[ $CMD == build && -z $LOADER ]]; then pick_ui; MODE=quick; system_questions; save_config; fi
   elif [[ $CMD == build ]]; then questions 0; save_config   # a disk prepared by an older version
   fi
-  if [[ ! -d $TOP/@ ]]; then
+  if [[ $FS == btrfs && ! -d $TOP/@ ]]; then
     btrfs -q subvolume create "$TOP/@"
     if [[ $SPLIT_HOME == 1 ]]; then btrfs -q subvolume create "$TOP/@home"; fi
   fi
   opts=noatime; if [[ $COMPRESS == 1 ]]; then opts+=,compress=zstd:1; fi
-  mount -t btrfs -o "subvol=@,$opts" "$ROOTDEV" "$LFS"
-  if [[ -d $TOP/@home ]]; then mkdir -p "$LFS/home"; mount -t btrfs -o "subvol=@home,$opts" "$ROOTDEV" "$LFS/home"; fi
+  if [[ $FS == btrfs ]]; then mount -t btrfs -o "subvol=@,$opts" "$ROOTDEV" "$LFS"; else mount --bind "$TOP" "$LFS"; fi
+  if [[ $FS == btrfs && -d $TOP/@home ]]; then mkdir -p "$LFS/home"; mount -t btrfs -o "subvol=@home,$opts" "$ROOTDEV" "$LFS/home"; fi
   # the swap of an encrypted disk: a file in its own subvolume, so that snapshots don't touch it
   if [[ $CRYPT == 1 && ${SWAP_GB:-0} != 0 && ! -s $LFS/swap/swapfile ]]; then
-    if [[ ! -d $LFS/swap ]]; then btrfs -q subvolume create "$LFS/swap"; fi
+    if [[ ! -d $LFS/swap ]]; then if [[ $FS == btrfs ]]; then btrfs -q subvolume create "$LFS/swap"; else mkdir "$LFS/swap"; fi; fi
     chmod 700 "$LFS/swap"; rm -f "$LFS/swap/swapfile"
-    if ! btrfs filesystem mkswapfile --size "${SWAP_GB}g" "$LFS/swap/swapfile" >/dev/null 2>&1; then
+    if [[ $FS != btrfs ]]; then
+      ( umask 077; dd if=/dev/zero of="$LFS/swap/swapfile" bs=1M count=$(( SWAP_GB * 1024 )) status=none ); mkswap -q "$LFS/swap/swapfile"
+    elif ! btrfs filesystem mkswapfile --size "${SWAP_GB}g" "$LFS/swap/swapfile" >/dev/null 2>&1; then
       rm -f "$LFS/swap/swapfile"; touch "$LFS/swap/swapfile"; chattr +C "$LFS/swap/swapfile"; chmod 600 "$LFS/swap/swapfile"
       fallocate -l "${SWAP_GB}G" "$LFS/swap/swapfile"; mkswap -q "$LFS/swap/swapfile"
     fi
@@ -429,6 +460,7 @@ attach() {
   STATE=$LFS/var/lib/pmo-bootstrap
 }
 snapshot() {
+  [[ $FS == btrfs ]] || return 0
   [[ -d $TOP/@$1 ]] || btrfs -q subvolume snapshot -r $TOP/@ "$TOP/@$1"
 }
 
@@ -561,7 +593,7 @@ chroot_tools() {
     find "$LFS"/usr/{lib,libexec} -name '*.la' -delete
     mark 7-cleanup
     sync; snapshot temptools
-    say "temporary tools are ready, snapshot @temptools saved"
+    say "temporary tools are ready"
   fi
 }
 
@@ -603,7 +635,7 @@ base_system() {
 
 # chapters 9-10: the answers, services and fstab
 configure_system() {
-  local f=$LFS/etc opts=noatime uuid pd esp swap log=$STATE/log/9-config.log t
+  local f=$LFS/etc opts=noatime uuid pd esp swap fsck=0 log=$STATE/log/9-config.log t
   if is_done 9-config; then return; fi
   say "9-config: name, users, language, services, fstab"
   if ! is_done 9-services; then
@@ -645,13 +677,14 @@ EOF
     else warn "kbd has no font $FONT_, the default one stays"; fi
   fi
   # fstab by UUID: names like nvme0n1p2 may change
-  if [[ $COMPRESS == 1 ]]; then opts+=,compress=zstd:1; fi
+  if [[ $FS == btrfs ]]; then opts="subvol=@,$opts"; if [[ $COMPRESS == 1 ]]; then opts+=,compress=zstd:1; fi; fi
+  if [[ $FS == ext4 ]]; then fsck=1; fi
   uuid=$(blkid -p -o value -s UUID "$ROOTDEV")
   pd=$(part_of_root); esp=$(blkid -p -o value -s UUID "${pd%2}1"); swap=$(blkid -p -o value -s UUID "${pd%2}3" 2>/dev/null || true)
   [[ -n $uuid && -n $esp ]] || die "can't read partition UUIDs"
   { echo "# file system  mount-point  type  options  dump  fsck"
-    echo "UUID=$uuid  /      btrfs  subvol=@,$opts  0  0"
-    if [[ -d $TOP/@home ]]; then echo "UUID=$uuid  /home  btrfs  subvol=@home,$opts  0  0"; fi
+    echo "UUID=$uuid  /      $FS  $opts  0  $fsck"
+    if [[ $FS == btrfs && -d $TOP/@home ]]; then echo "UUID=$uuid  /home  btrfs  ${opts/subvol=@/subvol=@home}  0  0"; fi
     echo "UUID=$esp  /boot  vfat  noatime,umask=0077  0  2"
     if [[ -n $swap ]]; then echo "UUID=$swap  swap   swap   pri=1  0  0"
     elif [[ -s $LFS/swap/swapfile ]]; then echo "/swap/swapfile  swap  swap  pri=1  0  0"; fi
@@ -693,6 +726,7 @@ more_packages() {
   local log=$STATE/log/a-packages.log t0=$SECONDS p l
   if is_done a-packages; then return; fi
   if [[ $CRYPT == 1 ]]; then EXTRAS+=" cryptsetup"; fi
+  case $FS in xfs) EXTRAS+=" xfsprogs" ;; f2fs) EXTRAS+=" f2fs-tools" ;; esac
   say "packages: $EXTRAS"
   cp -L /etc/resolv.conf "$LFS/etc/resolv.conf"
   # the new system can't download anything before it has curl: these two are fetched from here
@@ -771,7 +805,7 @@ boot_loader() {
     in_chroot /usr/bin/env EXTRA="$EXTRA" /usr/sbin/pmo-boot < /dev/null > "$log" 2>&1 || fail "$log" limine
   else
     pu=$(blkid -p -o value -s PART_ENTRY_UUID "$ROOTDEV")
-    opts="root=PARTUUID=$pu rootfstype=btrfs rootflags=subvol=@ rootwait ro${EXTRA:+ $EXTRA}"
+    opts="root=PARTUUID=$pu rootfstype=$FS$( [[ $FS != btrfs ]] || echo " rootflags=subvol=@" ) rootwait ro${EXTRA:+ $EXTRA}"
     v=$(cd "$LFS/boot"; ls vmlinuz-* | sort -V | tail -1)
     if [[ $LOADER == grub ]]; then
       grub-install --target=x86_64-efi --efi-directory="$LFS/boot" --boot-directory="$LFS/boot" --removable --no-nvram > "$log" 2>&1 || fail "$log" grub

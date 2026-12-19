@@ -1,0 +1,15 @@
+# xfs: mkfs, repair, grow
+name=xfsprogs
+version=7.3.0
+url=https://www.kernel.org/pub/linux/utils/fs/xfs/xfsprogs/xfsprogs-$version.tar.xz
+md5=2aa8efbbdaa9cb0b7cfc1e0c54fa85c5
+deps=(inih liburcu util-linux gettext pkgconf)
+
+build() {
+  make DEBUG=-DNDEBUG INSTALL_USER=root INSTALL_GROUP=root \
+       LOCAL_CONFIGURE_OPTIONS="--localstatedir=/var --enable-scrub=no --with-systemd-unit-dir=no"
+}
+package() {
+  make DIST_ROOT="$PKGDIR" PKG_DOC_DIR=/usr/share/doc/xfsprogs-$version install
+  rm -rf "$PKGDIR"/usr/lib/systemd
+}

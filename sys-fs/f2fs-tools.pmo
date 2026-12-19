@@ -1,0 +1,16 @@
+# f2fs: mkfs, fsck, resize
+name=f2fs-tools
+version=1.17.0
+url=https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git/snapshot/f2fs-tools-$version.tar.gz
+sha256=1dbc89ada373b43cc9130b47ad3f575117583ca74715e952046c88a121a2a469
+deps=(util-linux autoconf automake libtool pkgconf)
+
+build() {
+  ./autogen.sh
+  # bool is a word of the C language since C23, and this code makes its own. the header has major() and minor()
+  CFLAGS="${CFLAGS:--O2} -std=gnu17 -D_GNU_SOURCE -include sys/sysmacros.h" ./configure --prefix=/usr --sbindir=/usr/sbin --disable-static --without-selinux --without-lz4 --without-lzo2
+  make
+}
+package() {
+  make DESTDIR="$PKGDIR" install
+}

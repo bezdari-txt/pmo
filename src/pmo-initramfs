@@ -58,7 +58,7 @@ rescue "switch_root failed"
 '''
 BINS = 'bash cryptsetup mount switch_root findfs sleep mkdir insmod blkid ls cat'.split()
 # only those that the kernel has as modules get in
-MODULES = ('dm_crypt btrfs xts aesni_intel sha256 nvme ahci ata_piix sd_mod virtio_blk virtio_pci virtio_scsi '
+MODULES = ('dm_crypt btrfs ext4 xfs f2fs xts aesni_intel sha256 nvme ahci ata_piix sd_mod virtio_blk virtio_pci virtio_scsi '
            'mmc_block sdhci_pci vmd xhci_pci usbhid hid_generic i8042 atkbd').split()
 
 def die(t): sys.exit(f'xxx {t}')

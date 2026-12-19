@@ -1,0 +1,13 @@
+name=inih
+version=63
+url=https://github.com/benhoyt/inih/archive/r$version/inih-r$version.tar.gz
+md5=03672dfc28d5f8a5e030d6a2d2ef415b
+deps=(glibc gcc meson ninja pkgconf)
+
+build() {
+  meson setup build --prefix=/usr --buildtype=release
+  ninja -C build
+}
+package() {
+  DESTDIR="$PKGDIR" ninja -C build install
+}

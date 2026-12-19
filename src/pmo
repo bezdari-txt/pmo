@@ -6,7 +6,7 @@
 set -uo pipefail
 umask 022   # a stricter umask would leak into / and /usr through the merge
 
-PMO_VERSION=0.13.0
+PMO_VERSION=0.14.0
 
 # ---------- settings (override with environment variables) ----------
 PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
@@ -15,7 +15,7 @@ if [[ -r ${PMO_ROOT%/}/etc/pmo.conf ]]; then
   while IFS='=' read -r k v; do
     k=${k//[[:space:]]/}; v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}
     if [[ $v == \"*\" && ${#v} -ge 2 ]]; then v=${v:1:${#v}-2}; fi
-    case $k in JOBS|CFLAGS|TEST|PACK|BIN) k=PMO_$k; [[ -n ${!k:-} || -z $v ]] || printf -v "$k" '%s' "$v" ;; esac
+    case $k in JOBS|CFLAGS|TEST|PACK|BIN|KEEP|SNAPSHOT) k=PMO_$k; [[ -n ${!k:-} || -z $v ]] || printf -v "$k" '%s' "$v" ;; esac
   done < "${PMO_ROOT%/}/etc/pmo.conf"
 fi
 PMO_CFLAGS="${PMO_CFLAGS:-}"                               # for every package except the core ones
@@ -31,6 +31,8 @@ PMO_BIN="${PMO_BIN:-0}"                                    # 1 = use ready packa
 PMO_RELEASES="${PMO_RELEASES:-https://github.com/bezdari-txt/pmo-extra/releases/download/bin}"
 PMO_JOBS="${PMO_JOBS:-$(nproc 2>/dev/null || echo 1)}"
 PMO_TEST="${PMO_TEST:-0}"                                  # 1 = run check() from recipes
+PMO_KEEP="${PMO_KEEP:-1}"                                  # 1 = save the old version before replacing it, for pmo rollback
+PMO_SNAPSHOT="${PMO_SNAPSHOT:-1}"                          # 1 = btrfs snapshot before pmo update
 # directories scanned by "pmo track" (relative to PMO_ROOT)
 PMO_TRACK_DIRS="${PMO_TRACK_DIRS:-usr etc opt var/lib}"
 PMO_STOP="${PMO_STOP:-0}"                                  # 1 = stop at the first failed package
@@ -497,7 +499,7 @@ compile() {
   local -a flags=()
   # the toolchain chooses its flags itself, others can break it
   if [[ -n $PMO_CFLAGS && $(recipe_var "$p" danger) != 1 ]]; then flags=(CFLAGS="$PMO_CFLAGS" CXXFLAGS="$PMO_CFLAGS"); fi
-  env "${flags[@]}" PKGDIR="$pkgdir" SRCDIR="$work/src" MAKEFLAGS="-j$PMO_JOBS" PMO_TEST="$PMO_TEST" \
+  env "${flags[@]}" PKGDIR="$pkgdir" PMO_SRC="$work/src" MAKEFLAGS="-j$PMO_JOBS" PMO_TEST="$PMO_TEST" \
     PMO_JOBS="$PMO_JOBS" PMO_DB="$PMO_DB" CRUX_RUN="$(declare -f crux_names)$CRUX_RUN" bash -c '
     set -e
     eval "$CRUX_RUN"; unset CRUX_RUN
@@ -690,6 +692,7 @@ run_plan() {
     confirm "are you really sure?" || { echo "ok, cancelled"; return 0; }
   fi
 
+  if [[ ${UPDATING:-0} == 1 && $PMO_SNAPSHOT == 1 ]]; then snap_auto; fi
   for p in "${plan[@]}"; do
     bad=""
     for d in $(recipe_var "$p" deps); do
@@ -703,6 +706,7 @@ run_plan() {
       warn "$p skipped: dependency $bad failed"
       skipped+=("$p"); broken[$p]=1; continue
     fi
+    save_old "$p"
     if build_one "$p"; then
       ok+=("$p")
     else
@@ -762,12 +766,166 @@ cmd_update() {
     v=$(installed_version "$p" || true)
     nv=$(recipe_var "$p" version)
     [[ $v == "$nv" ]] && continue
+    if [[ -f $PMO_DB/$p/held && $(< "$PMO_DB/$p/held") == "$nv" ]]; then
+      warn "$p stays at $v, you rolled it back from $nv. to take $nv anyway: pmo install $p"; continue
+    fi
     if [[ -n $v && $(printf '%s\n%s\n' "$v" "$nv" | sort -V | tail -1) == "$v" ]]; then
       warn "$p: recipe ($nv) is older than installed ($v), skipping. to downgrade: pmo install $p"; continue
     fi
     plan+=("$p")
   done
-  run_plan "${plan[@]}"
+  UPDATING=1 run_plan "${plan[@]}"
+}
+
+# ---------- going back ----------
+# before a package is replaced by another version, the old one is packed. the two newest are kept
+save_old() {
+  local p=$1 v f n=0 list=$PMO_PKGS/.old
+  [[ $PMO_KEEP == 1 ]] && is_installed "$p" && [[ -z $(origin "$p") ]] || return 0
+  v=$(installed_version "$p"); [[ $v != "$(recipe_var "$p" version)" ]] || return 0
+  pkg_file "$p" "$v" > /dev/null && return 0      # saved already
+  if ! ( cmd_pack "$p" ) > /dev/null 2>&1; then warn "$p $v can't be saved, pmo rollback won't have it"; return 0; fi
+  f=$(pkg_file "$p" "$v") || return 0
+  echo "$p ${f##*/}" >> "$list"
+  while read -r _ f; do
+    n=$((n + 1)); (( n <= 2 )) && continue
+    rm -f "${PMO_PKGS:?}/${f:?}"; grep -vxF "$p $f" "$list" > "$list.new"; mv "$list.new" "$list"
+  done < <(awk -v p="$p" '$1 == p' "$list" | tac)
+}
+saved_versions() {   # <package>: version and file, the newest version first
+  local f
+  for f in "$PMO_PKGS/$1"-*.pmo.tar.*; do
+    [[ -f $f ]] || continue
+    [[ $(tar -xOf "$f" .PMO/recipe 2>/dev/null | sed -n 's/^name=//p' | head -1) == "$1" ]] || continue
+    printf '%s\t%s\n' "$(tar -xOf "$f" .PMO/version 2>/dev/null)" "$f"
+  done | sort -t$'\t' -k1,1Vr
+}
+cmd_rollback() {
+  (( $# )) || die "pmo rollback <package> [version]"
+  local p=${1##*/} want=${2:-} cur v f="" to="" new="" dir keep list
+  is_installed "$p" || die "$p is not installed"
+  [[ $p != glibc ]] || die "glibc can't go back: programs built with the new one wouldn't start. use a snapshot: pmo snapshot list"
+  cur=$(installed_version "$p"); list=$(saved_versions "$p")
+  while IFS=$'\t' read -r v dir; do
+    [[ -n $v && $v != "$cur" ]] || continue
+    if [[ -n $want ]]; then [[ $v == "$want" ]] || continue
+    else [[ $(printf '%s\n%s\n' "$v" "$cur" | sort -V | head -1) == "$v" ]] || continue; fi
+    to=$v f=$dir; break
+  done <<< "$list"
+  if [[ -z $f ]]; then
+    echo "saved versions of $p: $(cut -f1 <<< "$list" | tr '\n' ' ')" >&2
+    die "nothing to go back to from $cur${want:+ ($want)}"
+  fi
+  recipe_exists "$p" && new=$(recipe_var "$p" version)
+  echo "  $p  $cur -> $to"
+  confirm "go back?" || { echo "ok, cancelled"; return 0; }
+  # the recipe of that time comes from the package
+  dir=$(mktemp -d /tmp/pmo-back.XXXXXX); tar -xOf "$f" .PMO/recipe > "$dir/$p.pmo" || { rm -rf "${dir:?}"; die "broken package $f"; }
+  keep=$PMO_RECIPES
+  if PMO_RECIPES=$dir; PMO_BIN=1 PMO_PACK=0 build_one "$p"; then v=0; else v=1; fi
+  PMO_RECIPES=$keep; rm -rf "${dir:?}"
+  (( v == 0 )) || die "$p was not changed, log: $PMO_LOGS/$p-$to.log"
+  [[ -z $new || $new == "$to" ]] || echo "$new" > "$PMO_DB/$p/held"
+  msg "$p $to is back. pmo update skips $new, the next version comes as usual"
+}
+
+# snapshots of the whole system: btrfs, the system in a subvolume like @. they lie next to it as
+# @pmo-<date>, can be started from the menu of limine and put back with pmo snapshot restore.
+# /home is a subvolume of its own and stays as it is
+SNAP_RE='^@(pmo|old)-[0-9]{8}-[0-9]{6}$'
+snap_open() {   # mounts the top of the file system, sets SNAP_TOP and SNAP_SUB
+  local src fs
+  read -r src fs < <(findmnt -nro SOURCE,FSTYPE "${PMO_ROOT:-/}") || return 1
+  [[ $fs == btrfs && $src == *"[/"* ]] || return 1
+  SNAP_SUB=${src#*\[/}; SNAP_SUB=${SNAP_SUB%\]}
+  [[ $SNAP_SUB != */* ]] || return 1
+  SNAP_TOP=$(mktemp -d /tmp/pmo-top.XXXXXX)
+  mount -t btrfs -o subvolid=5 "${src%%\[*}" "$SNAP_TOP" || { rmdir "$SNAP_TOP"; return 1; }
+}
+snap_close() { umount "$SNAP_TOP" && rmdir "$SNAP_TOP"; }
+snap_names() { ( cd "$SNAP_TOP" && for n in @*; do [[ $n =~ $SNAP_RE ]] && echo "$n"; done; true ) | sort -t- -k2r; }
+snap_make() {   # the copy gets its own name in fstab, otherwise it would mount the original
+  local n=@pmo-$(date +%Y%m%d-%H%M%S)
+  btrfs subvolume snapshot "$SNAP_TOP/$SNAP_SUB" "$SNAP_TOP/$n" > /dev/null || return 1
+  snap_fstab "$n" "$SNAP_SUB"; echo "$n"
+}
+snap_fstab() { [[ ! -f $SNAP_TOP/$1/etc/fstab ]] || sed -i -E "/^[^#]*[[:space:]]\/[[:space:]]/s/subvol=\/?$2([,[:space:]])/subvol=$1\1/" "$SNAP_TOP/$1/etc/fstab"; }
+# the first entry of limine.conf, repeated for every snapshot. the rest of the file is not touched
+snap_menu() {
+  local c=$PMO_ROOT/boot/limine.conf n path mod cmd ker left=""
+  [[ -w $c ]] || return 0
+  path=$(sed -n 's/^[[:space:]]*path:[[:space:]]*//p' "$c" | head -1); cmd=$(sed -n 's/^[[:space:]]*cmdline:[[:space:]]*//p' "$c" | head -1)
+  mod=$(awk '/^\//{e++} e == 1 && /^[ \t]*module_path:/ {sub(/^[ \t]*module_path:[ \t]*/, ""); print}' "$c")
+  sed '/^# snapshots of pmo/,/^# end of snapshots/d' "$c" > "$c.pmo" || return 1
+  if [[ " ${cmd//,/ } " =~ subvol=/?@[a-zA-Z0-9-]*\  ]]; then
+    ker=${path##*/vmlinuz-}
+    {
+      for n in $(snap_names); do
+        [[ $n == @pmo-* ]] || continue
+        if [[ ! -d $SNAP_TOP/$n/usr/lib/modules/$ker ]]; then left+="$n "; continue; fi
+        [[ -n ${first:-} ]] || { local first=1; printf '# snapshots of pmo, written by pmo snapshot\n/Snapshots\n'; }
+        printf '//%s\n  protocol: linux\n  path: %s\n' "${n:5:4}-${n:9:2}-${n:11:2} ${n:14:2}:${n:16:2}" "$path"
+        while IFS= read -r m; do [[ -z $m ]] || printf '  module_path: %s\n' "$m"; done <<< "$mod"
+        printf '  cmdline: %s\n' "$(sed -E "s/subvol=\/?@[a-zA-Z0-9-]*/subvol=$n/" <<< "$cmd")"
+      done
+      [[ -z ${first:-} ]] || echo "# end of snapshots"
+    } >> "$c.pmo"
+  fi
+  mv "$c.pmo" "$c"
+  [[ -z $left ]] || warn "no modules for the kernel $ker in: $left- they are not in the boot menu"
+}
+snap_auto() {
+  local n old
+  command -v btrfs >/dev/null && snap_open 2>/dev/null || return 0
+  if n=$(snap_make); then
+    msg "snapshot ${n} (go back: pmo snapshot restore ${n})"
+    # three are enough: every one holds the files that were replaced since
+    for old in $(snap_names | grep '^@pmo-' | tail -n +4); do
+      [[ $old == "$SNAP_SUB" ]] || btrfs subvolume delete "$SNAP_TOP/${old:?}" > /dev/null
+    done
+    snap_menu
+  else warn "no snapshot, the disk may be full"; fi
+  snap_close
+}
+cmd_snapshot() {
+  local n old sure d
+  case ${1:-list} in create|list|restore|remove|menu) ;; *) die "pmo snapshot [create | list | restore <name> | remove <name...>]" ;; esac
+  (( EUID == 0 )) || die "become root first: su -"
+  command -v btrfs >/dev/null && snap_open || die "snapshots need btrfs with the system in a subvolume"
+  trap 'umount "$SNAP_TOP" 2>/dev/null; rmdir "$SNAP_TOP" 2>/dev/null' EXIT
+  case ${1:-list} in
+    create) n=$(snap_make) || die "can't make a snapshot"; snap_menu; msg "$n" ;;
+    menu) snap_menu ;;
+    list)
+      echo "running: $SNAP_SUB"
+      for n in $(snap_names); do echo "  $n  ${n:5:4}-${n:9:2}-${n:11:2} ${n:14:2}:${n:16:2}$([[ $n == @old-* ]] && echo "  (replaced by a restore)")"; done ;;
+    remove)
+      shift; (( $# )) || die "remove which one? see pmo snapshot list"
+      for n in "$@"; do
+        [[ $n =~ $SNAP_RE && -d $SNAP_TOP/$n ]] || die "no snapshot $n"
+        [[ $n != "$SNAP_SUB" ]] || die "$n is running right now"
+      done
+      confirm "delete $*? there is no way back" || { echo "ok, cancelled"; return 0; }
+      for n in "$@"; do btrfs subvolume delete "$SNAP_TOP/${n:?}" > /dev/null && msg "$n deleted"; done
+      snap_menu ;;
+    restore)
+      n=${2:-}; [[ $n =~ $SNAP_RE && -d $SNAP_TOP/$n ]] || die "which one? see pmo snapshot list"
+      [[ -d $SNAP_TOP/@ ]] || die "the system is not in the subvolume @, restore it by hand"
+      old=@old-$(date +%Y%m%d-%H%M%S)
+      echo "the system becomes what it was at $n. the present one is kept as $old"
+      [[ -d $SNAP_TOP/@home ]] || warn "/home is inside of the system here, so your files go back too. the new ones stay in $old"
+      confirm "go back?" || { echo "ok, cancelled"; return 0; }
+      mv "$SNAP_TOP/@" "$SNAP_TOP/$old" || die "nothing was changed"
+      if ! btrfs subvolume snapshot "$SNAP_TOP/$n" "$SNAP_TOP/@" > /dev/null; then mv "$SNAP_TOP/$old" "$SNAP_TOP/@"; die "can't copy $n, nothing was changed"; fi
+      snap_fstab @ "$n"; snap_fstab "$old" @
+      # subvolumes inside of the system (the swap file) are not in a snapshot, only empty directories
+      while read -r d; do
+        [[ -d $SNAP_TOP/@/$d ]] && ! rmdir "$SNAP_TOP/@/$d" 2>/dev/null && continue
+        mkdir -p "$(dirname "$SNAP_TOP/@/$d")"; mv "$SNAP_TOP/$old/$d" "$SNAP_TOP/@/$d" || warn "/$d stays in $old"
+      done < <(btrfs subvolume list "$SNAP_TOP" | sed -n "s|.* path $old/||p")
+      snap_menu
+      msg "done, reboot now. if everything is fine: pmo snapshot remove $old" ;;
+  esac
 }
 
 cmd_remove() {
@@ -1394,7 +1552,7 @@ cmd_import() {
 CRUX_RUN='
 crux_run() {
   local f
-  export PKG=$PKGDIR SRC=$SRCDIR JOBS=$PMO_JOBS PKGMK_SOURCE_DIR=$SRCDIR
+  export PKG=$PKGDIR SRC=$PMO_SRC JOBS=$PMO_JOBS PKGMK_SOURCE_DIR=$PMO_SRC
   export CFLAGS="${CFLAGS:--O2 -pipe}"
   export CXXFLAGS="${CXXFLAGS:-$CFLAGS}"
   cd "$SRC"
@@ -1541,6 +1699,48 @@ cmd_check() {
   return 0
 }
 
+# pmo bump <package> [version]: new version= and checksum in the recipe.
+# run inside of a clone of a recipe repository it changes the file there
+cmd_bump() {
+  (( $# )) || die "pmo bump <package> [version]"
+  local p=${1##*/} new=${2:-} f ver url nurl tmp sum raw a b rc=0
+  for f in ./*/"$p.pmo"; do if [[ -f $f ]]; then PMO_RECIPES=$PWD; break; fi; done
+  recipe_exists "$p" || die "no recipe for '$p'"
+  f=$(recipe_file "$p"); [[ -w $f ]] || die "no rights to change $f"
+  ver=$(recipe_var "$p" version); url=$(recipe_var "$p" url)
+  [[ $url == http* && -z $(recipe_var "$p" provides) ]] || die "$p: the file comes from the repository itself, not from its authors"
+  if [[ -z $new ]]; then
+    new=$(upstream "$p") || rc=$?
+    [[ -n $new ]] || die "$p: can't find out the newest version, give it: pmo bump $p <version>"
+  fi
+  [[ $new =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || die "strange version '$new'"
+  [[ $new != "$ver" ]] || { msg "$p $ver is the newest"; return 0; }
+  # the version, its parts with _ and directories like 2.90/ or v9/
+  raw=$(sed -n 's/^url=//p' "$f" | head -1); nurl=$raw
+  nurl=${nurl//"$ver"/\$version}; nurl=${nurl//"${ver//./_}"/"${new//./_}"}
+  a=${ver%.*} b=${new%.*}; [[ $a == "$b" || $a == "$ver" ]] || { nurl=${nurl//"/$a/"/"/$b/"}; nurl=${nurl//"/v$a/"/"/v$b/"}; }
+  a=${ver%%.*} b=${new%%.*}; [[ $a == "$b" ]] || { nurl=${nurl//"/$a/"/"/$b/"}; nurl=${nurl//"/v$a/"/"/v$b/"}; nurl=${nurl//"/v$a.x/"/"/v$b.x/"}; }
+  a=${nurl//\$\{version\}/$new}; a=${a//\$version/$new}; a=${a//\$\{name\}/$p}; a=${a//\$name/$p}; a=${a#\"}; a=${a%\"}
+  [[ $a != *\$* ]] || die "$p: can't work out the link, change it by hand: $raw"
+  tmp=$(mktemp -d /tmp/pmo-bump.XXXXXX)
+  msg "$p $ver -> $new: $a"
+  curl -fL -# --retry 3 -o "$tmp/src" "$a" || { rm -rf "${tmp:?}"; die "no such file, change the recipe by hand"; }
+  if [[ $a =~ \.(t[gx]z|tbz2|tar\.[a-z0-9]+)$ ]] && ! tar -tf "$tmp/src" > /dev/null 2>&1; then rm -rf "${tmp:?}"; die "what came is not an archive"; fi
+  sum=$(file_hash "$tmp/src")
+  # one checksum, always sha256. the rest of the file stays
+  awk -v v="$new" -v u="$nurl" -v s="$sum" '
+    /^version=/ && !a { print "version=" v; a = 1; next }
+    /^url=/ && !b     { print "url=" u; print "sha256=" s; b = 1; next }
+    /^(md5|sha256)=/  { next }
+    { print }' "$f" > "$tmp/recipe"
+  bash -n "$tmp/recipe" || { rm -rf "${tmp:?}"; die "the recipe would be broken, nothing was changed"; }
+  diff -u --label old --label new "$f" "$tmp/recipe"
+  cat "$tmp/recipe" > "$f"; rm -rf "${tmp:?}"
+  a=$(grep -nF -- "$ver" "$f" | grep -v '^[0-9]*:#'); [[ -z $a ]] || warn "the old version is still here, look: $a"
+  [[ -z $(recipe_var "$p" extra) ]] || warn "$p has patches (extra=), check that they still fit"
+  msg "changed: $f. the checksum is of the file that came now, build it before you publish: pmo install $p"
+}
+
 cmd_sync() {
   if [[ -d $PMO_RECIPES/.git ]]; then
     msg "updating recipes (git pull)"
@@ -1590,10 +1790,14 @@ pmo $PMO_VERSION — put me on 🔥
   pmo install <pkg...>       build and install (with dependencies)
   pmo remove  <pkg...>       remove
   pmo update                 update everything whose recipe has a new version (or: upgrade)
+  pmo rollback <pkg> [ver]   put the previous version back (saved before every update)
+  pmo snapshot [create|list|restore|remove]
+                             the whole system at some moment: btrfs only, also made by pmo update
   pmo rebuild [check]        rebuild packages that still use old libraries (check = only show)
   pmo sync                   download new recipes (git pull)
   pmo repo [add|remove|list] more recipe repositories, for example pmo-extra
   pmo check [pkg...]         compare the recipes with the newest releases of the programs
+  pmo bump <pkg> [version]   put the newest version and its checksum into the recipe
   pmo pack <pkg...|--all>    save installed packages as ready ones, to install without building
   pmo makebin <pkg>          make <pkg>-bin: a file for github releases and a recipe that downloads it
   pmo adopt <pkg|--all>      take over packages you built by hand from the book
@@ -1615,7 +1819,7 @@ pmo $PMO_VERSION — put me on 🔥
   -y, --yes                  don't ask for confirmation
   -b, --bin                  use ready packages where they match the recipe, build the rest
 
-settings: /etc/pmo.conf, lines JOBS= CFLAGS= TEST= PACK= BIN=
+settings: /etc/pmo.conf, lines JOBS= CFLAGS= TEST= PACK= BIN= KEEP= SNAPSHOT=
 env: PMO_ROOT PMO_RECIPES PMO_DB PMO_CACHE PMO_LOGS PMO_WORK PMO_JOBS
      PMO_PKGS          where ready packages are (/var/cache/pmo/packages)
      PMO_PACK=1        save a ready package after every build
@@ -1646,13 +1850,16 @@ set -- "${args[@]+"${args[@]}"}"
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  install|i|remove|rm|adopt|track|update|upgrade|up|rebuild|pack|makebin) lock; recover ;;
+  install|i|remove|rm|adopt|track|update|upgrade|up|rebuild|pack|makebin|rollback|snapshot) lock; recover ;;
 esac
 case $cmd in
   install|i) cmd_install "$@" ;;
   remove|rm) cmd_remove "$@" ;;
   pack)      cmd_pack "$@" ;;
   makebin)   cmd_makebin "$@" ;;
+  rollback)  cmd_rollback "$@" ;;
+  snapshot)  cmd_snapshot "$@" ;;
+  bump)      cmd_bump "$@" ;;
   adopt)     cmd_adopt "$@" ;;
   track)     cmd_track "$@" ;;
   hook)      cmd_hook ;;

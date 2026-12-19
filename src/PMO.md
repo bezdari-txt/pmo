@@ -146,7 +146,7 @@ Functions, called in this order **in one shell** (so `cd build` in `build()` is 
 | `watch`          | no       | where `pmo check` looks instead of `url`: a git repository or a page with files | — |
 | `hold`           | no       | `hold=7`: `pmo check` reports only versions 7 and 7.* | — |
 
-Available in functions: `$PKGDIR` (staging dir), `$SRCDIR` (where everything is unpacked), `$MAKEFLAGS`.
+Available in functions: `$PKGDIR` (staging dir), `$PMO_SRC` (where everything is unpacked), `$MAKEFLAGS`.
 All functions except `post_install` run under `set -e`.
 
 Extra files from `extra=()` are placed **next to** the unpacked source directory,
@@ -162,6 +162,19 @@ so `cp foo "$PKGDIR"/usr/lib` works; empty dirs are pruned after `package()`.
 build system (meson, cmake, configure, cargo, python, make), computes the sha256, guesses the
 dependencies by `.pc` files and writes a draft to `PMO_RECIPES/local/`. It runs no code from the archive.
 A draft is a starting point: check the dependencies and options before installing.
+
+### 4.2.4 New versions
+
+`pmo check` shows what is outdated, `pmo bump <pkg>` puts the newest version and its sha256 into the recipe.
+Run it inside of a clone of a recipe repository: it changes the file there. The checksum is of the file that came
+at that moment, so build the package before publishing.
+
+### 4.2.5 Going back
+
+- before a package is replaced by another version, the old one is packed into `PMO_PKGS` (the two newest are kept).
+  `pmo rollback <pkg> [version]` puts it back, and `pmo update` then skips the version you left. Off: `KEEP=0`
+- on btrfs `pmo update` first makes a snapshot of the system, `@pmo-<date>`, three are kept. They are in the menu of
+  limine, `pmo snapshot restore <name>` puts one back for good. The kernel in `/boot` and `/home` are not in it. Off: `SNAPSHOT=0`
 
 ### 4.2.3 Ready packages on GitHub
 

@@ -1,0 +1,13 @@
+name=liburcu
+version=0.15.7
+url=https://lttng.org/files/urcu/userspace-rcu-$version.tar.bz2
+md5=659dc6691b84ab873a4915189c8a8763
+deps=(glibc)
+
+build() {
+  ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --disable-static --docdir=/usr/share/doc/liburcu-$version
+  make
+}
+package() {
+  make DESTDIR="$PKGDIR" install
+}

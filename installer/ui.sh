@@ -113,9 +113,10 @@ settings_table() {
 esp_mb|ESP_MB|25[6-9]|2[6-9][0-9]|[3-9][0-9]{2}|[1-9][0-9]{3}|boot partition for kernels, MB
 root_gb|ROOT_GB|0|[3-9][0-9]|[1-9][0-9]{2,4}|system partition, GB. 0 = all the remaining space
 swap_gb|SWAP_GB|0|[1-9][0-9]{0,2}|swap partition, GB. 0 = none
+filesystem|FS|btrfs|ext4|xfs|f2fs|btrfs has snapshots and compression, the others are plain
 encrypt|CRYPT|yes|no|encrypt the disk with LUKS2. a passphrase at every start, swap becomes a file, loader limine or none
-compress|COMPRESS|yes|no|compress files with zstd
-separate_home|SPLIT_HOME|yes|no|/home in its own btrfs subvolume
+compress|COMPRESS|yes|no|compress files with zstd, only btrfs
+separate_home|SPLIT_HOME|yes|no|/home in its own subvolume, only btrfs
 EOF
   fi
   cat << 'EOF'

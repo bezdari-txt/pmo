@@ -416,6 +416,37 @@ check "building big asks to remove big-bin first" '! "$PMO" -y install big > "$T
 "$PMO" -y update > "$T/out" 2>&1
 check "update doesn't bring big back" '[[ ! -d $PMO_DB/big ]]'
 
+echo "nothing strange in the environment of a build (0.14.0)"
+raw envv 1 'build() { env | sed "s/=.*//" | sort > e; }
+package() { cp e "$PKGDIR/usr/share/envv"; }'
+"$PMO" -y install envv > "$T/out" 2>&1
+# configure scripts read names like SRCDIR, so everything of ours except PKGDIR and MAKEFLAGS starts with PMO_
+check "only PKGDIR, MAKEFLAGS and PMO_ names are added" '[[ -z $(comm -23 "$PMO_ROOT/usr/share/envv" <(env | sed "s/=.*//" | sort) | grep -vE "^(PKGDIR|MAKEFLAGS|PMO_[A-Z_]+|CFLAGS|CXXFLAGS|_|SHLVL|PWD|OLDPWD)$") ]]'
+
+echo "rollback and bump (0.14.0)"
+export PMO_PKGS=$T/pkgs14
+mk() { pkg rb "$1" "all:\ninstall:\n\tinstall -d \$(DESTDIR)/usr/share/rb\n\techo $1 > \$(DESTDIR)/usr/share/rb/v\n\ttouch \$(DESTDIR)/usr/share/rb/only-$1\n"; recipe t rb "$1" ""; }
+mk 1.0; "$PMO" -y install rb > "$T/out" 2>&1
+for v in 1.1 1.2 1.3; do mk $v; "$PMO" -y update > "$T/out" 2>&1; done
+check "old versions are saved, two of them" '[[ ! -e $(echo $PMO_PKGS/rb-1.0*) && -e $(echo $PMO_PKGS/rb-1.1*) && -e $(echo $PMO_PKGS/rb-1.2*) ]]'
+"$PMO" -y rollback rb > "$T/out" 2>&1
+check "rollback brings the previous one" '[[ $(cat "$PMO_ROOT/usr/share/rb/v") == 1.2 && -e $PMO_ROOT/usr/share/rb/only-1.2 && ! -e $PMO_ROOT/usr/share/rb/only-1.3 && $(cat "$PMO_DB/rb/version") == 1.2 ]]'
+"$PMO" -y update > "$T/out" 2>&1
+check "update skips the version we left" '[[ $(cat "$PMO_DB/rb/version") == 1.2 ]] && grep -q "rolled it back from 1.3" "$T/out"'
+mk 1.4; "$PMO" -y update > "$T/out" 2>&1
+check "but takes the next one" '[[ $(cat "$PMO_DB/rb/version") == 1.4 && ! -e $PMO_DB/rb/held ]]'
+"$PMO" -y rollback rb 1.1 > "$T/out" 2>&1
+check "rollback to a given version" '[[ $(cat "$PMO_DB/rb/version") == 1.1 ]]'
+check "no such version, nothing happens" '! "$PMO" -y rollback rb 0.5 > "$T/out" 2>&1 && [[ $(cat "$PMO_DB/rb/version") == 1.1 ]]'
+W=$T/w14; mkdir -p "$W"/bp/{2.90,2.91} "$T/clone/cat"; echo x > "$W/x"; tar -czf "$W/bp/2.90/bp-2.90.1.tar.gz" -C "$W" x; echo y > "$W/x"; tar -czf "$W/bp/2.91/bp-2.91.0.tar.gz" -C "$W" x
+( cd "$W" && exec python3 -m http.server 18767 --bind 127.0.0.1 ) > /dev/null 2>&1 & web=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -fs http://127.0.0.1:18767/ > /dev/null && break; sleep 0.3; done
+printf 'name=bp\nversion=2.90.1\nurl=http://127.0.0.1:18767/bp/2.90/bp-$version.tar.gz\nmd5=0123\nsha256=\ndeps=()\npackage() { :; }\n' > "$T/clone/cat/bp.pmo"
+( cd "$T/clone" && "$PMO" bump bp ) > "$T/out" 2>&1
+check "bump: version, directory and checksum" 'grep -qx "version=2.91.0" "$T/clone/cat/bp.pmo" && grep -qF "bp/2.91/bp-\$version.tar.gz" "$T/clone/cat/bp.pmo" && grep -qx "sha256=$(sha256sum < "$W/bp/2.91/bp-2.91.0.tar.gz" | cut -d" " -f1)" "$T/clone/cat/bp.pmo" && ! grep -q "^md5" "$T/clone/cat/bp.pmo"'
+check "bump: a version that doesn't exist changes nothing" '! ( cd "$T/clone" && "$PMO" bump bp 9.9 ) > "$T/out" 2>&1 && grep -qx "version=2.91.0" "$T/clone/cat/bp.pmo"'
+kill $web
+
 cd /
 rm -rf "$T"
 echo

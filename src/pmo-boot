@@ -53,4 +53,6 @@ entry() {
 } > /boot/limine.conf.new
 [[ ! -f /boot/limine.conf ]] || cp /boot/limine.conf /boot/limine.conf.old
 mv /boot/limine.conf.new /boot/limine.conf
+# snapshots get their place in the menu back
+if command -v pmo >/dev/null && [[ $sub == @* ]]; then pmo snapshot menu || true; fi
 echo ">>> /boot/limine.conf is ready: $(tr '\n' ' ' <<< "$kernels")"
