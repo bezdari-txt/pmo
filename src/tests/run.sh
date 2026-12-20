@@ -449,6 +449,18 @@ check "bump: version, directory and checksum" 'grep -qx "version=2.91.0" "$T/clo
 check "bump: a version that doesn't exist changes nothing" '! ( cd "$T/clone" && "$PMO" bump bp 9.9 ) > "$T/out" 2>&1 && grep -qx "version=2.91.0" "$T/clone/cat/bp.pmo"'
 kill $web
 
+echo "clean (0.16.0)"
+mkdir -p "$PMO_ROOT"/{sources,opt/pmo-src,usr/src/linux-9.9/include/config,usr/src/linux-8.8/include/config,boot,usr/lib/modules/9.9-x,var/lib/pmo-bootstrap/done} "$PMO_CACHE/zz"
+for f in "$PMO_ROOT"/{sources/a,opt/pmo-src/a,usr/src/linux-9.9/a,usr/src/linux-8.8/a} "$PMO_CACHE/zz/a"; do head -c 3000000 /dev/urandom > "$f"; done
+echo 9.9-x > "$PMO_ROOT/usr/src/linux-9.9/include/config/kernel.release"; echo 8.8-x > "$PMO_ROOT/usr/src/linux-8.8/include/config/kernel.release"; touch "$PMO_ROOT/boot/config-9.9-x"
+"$PMO" -y clean > "$T/out" 2>&1
+check "clean: -y takes only what comes again" '[[ ! -e $PMO_CACHE/zz && -e $PMO_ROOT/sources/a && -e $PMO_ROOT/usr/src/linux-9.9/a && -d $PMO_CACHE ]] && ls "$PMO_PKGS"/*.zst > /dev/null'
+touch "$PMO_ROOT/var/lib/pmo-bootstrap/done/f-packages"; yes n | "$PMO" clean > "$T/out" 2>&1
+check "clean: no means no" '[[ -e $PMO_ROOT/sources/a && -e $PMO_ROOT/usr/src/linux-9.9/a ]] && grep -q "MB  sources of the installer" "$T/out"'
+yes y | "$PMO" clean > "$T/out" 2>&1
+check "clean: yes to everything, but a kernel without its config stays" '[[ ! -e $PMO_ROOT/sources/a && ! -e $PMO_ROOT/opt/pmo-src && ! -e $PMO_ROOT/usr/src/linux-9.9 && -e $PMO_ROOT/usr/src/linux-8.8/a ]] && ! ls "$PMO_PKGS"/*.zst > /dev/null 2>&1'
+check "clean: programs still belong to their packages" '"$PMO" list > "$T/out" 2>&1 && [[ -d $PMO_DB/user ]]'
+
 cd /
 rm -rf "$T"
 echo

@@ -6,7 +6,7 @@
 set -uo pipefail
 umask 022   # a stricter umask would leak into / and /usr through the merge
 
-PMO_VERSION=0.15.0
+PMO_VERSION=0.16.0
 
 # ---------- settings (override with environment variables) ----------
 PMO_ROOT="${PMO_ROOT:-/}"                                  # where the system lives
@@ -1715,6 +1715,67 @@ cmd_check() {
   return 0
 }
 
+# ---------- free the disk ----------
+clean_size() { du -scxm -- "$@" 2>/dev/null | tail -1 | cut -f1; }
+clean_free() { df -Pk "${PMO_ROOT:-/}" | awk 'NR == 2 {print int($4 / 1024)}'; }
+# <text> <careful: 1 = never without a question> <paths...>: shows the size, asks, deletes
+clean_group() {
+  local text=$1 careful=$2 mb p; shift 2
+  local -a real=()
+  for p in "$@"; do
+    # a wrong setting must not turn into rm of something big
+    [[ -e $p && $p == /*/* && $p != *..* ]] && real+=("$p")
+  done
+  (( ${#real[@]} )) || return 0
+  mb=$(clean_size "${real[@]}"); (( ${mb:-0} > 0 )) || return 0
+  echo; printf '%6s MB  %s\n' "$mb" "$text"
+  if [[ $careful == 1 && $ASSUME_YES == 1 ]]; then echo "           kept, -y doesn't touch it"; return 0; fi
+  confirm "           delete?" || return 0
+  rm -rf -- "${real[@]}" && _freed=$((_freed + mb))
+}
+cmd_clean() {
+  local r=${PMO_ROOT%/} n f v left
+  local -a kern=() old=() snaps=()
+  _freed=0
+  (( EUID == 0 )) || [[ -n $r ]] || die "become root first: su -"
+  left=$(clean_free)
+  shopt -s nullglob dotglob
+  clean_group "downloaded sources, they come again when needed" 0 "${PMO_CACHE:?}"/*
+  clean_group "what is left from builds" 0 "${PMO_WORK:?}"/*
+  clean_group "logs of builds" 0 "${PMO_LOGS:?}"/*.log
+  # the installer leaves its things for the case when it has to continue
+  if [[ -e $r/var/lib/pmo-bootstrap/done/f-packages ]]; then
+    clean_group "sources of the installer, /sources" 0 "$r"/sources/*
+    clean_group "recipes of the installer, /opt/pmo-src" 0 "$r/opt/pmo-src"
+  fi
+  # kernels: the program and its config are in /boot, the modules in /usr/lib/modules
+  for n in "$r"/usr/src/linux-*/; do
+    n=${n%/}; v=$(cat "$n/include/config/kernel.release" 2>/dev/null) || continue
+    [[ -f $r/boot/config-$v && -d $r/usr/lib/modules/$v ]] && kern+=("$n")
+  done
+  clean_group "source and object files of the kernel. needed only to change it, the config stays in /boot" 1 "${kern[@]}"
+  for f in "$PMO_PKGS"/*.pmo.tar.*; do old+=("$f"); done
+  clean_group "ready packages. without them there is no pmo rollback until the next update" 1 "${old[@]}" "$PMO_PKGS/.old"
+  shopt -u nullglob dotglob
+  # two points inside of the installation
+  if [[ -z $r ]] && command -v btrfs >/dev/null && snap_open 2>/dev/null; then
+    for n in @temptools @base; do [[ -d $SNAP_TOP/$n ]] && snaps+=("$n"); done
+    if (( ${#snaps[@]} )); then
+      echo; echo "           snapshots of the installer: ${snaps[*]}. nobody needs them in a finished system"
+      if [[ $ASSUME_YES == 1 ]]; then echo "           kept, -y doesn't touch it"
+      elif confirm "           delete?"; then
+        for n in "${snaps[@]}"; do btrfs subvolume delete "$SNAP_TOP/${n:?}" > /dev/null; done
+        btrfs subvolume sync "$SNAP_TOP" 2>/dev/null
+      fi
+    fi
+    n=$(snap_names | grep -c .); (( n == 0 )) || { echo; echo "           $n snapshots of pmo hold old files too: pmo snapshot list"; }
+    snap_close
+  fi
+  # btrfs gives the space back a moment later
+  if (( _freed )) || (( ${#snaps[@]} )); then sync; sleep 3; sync; fi
+  echo; msg "free: $((left / 1024)) GB -> $(($(clean_free) / 1024)) GB"
+}
+
 # pmo bump <package> [version]: new version= and checksum in the recipe.
 # run inside of a clone of a recipe repository it changes the file there
 cmd_bump() {
@@ -1804,6 +1865,7 @@ usage() {
 pmo $PMO_VERSION — put me on 🔥
 
   pmo install <pkg...>       build and install (with dependencies)
+  pmo clean                  free the disk: old sources, logs, what the installer left. asks about each
   pmo fetch   <pkg...>       only download the sources
   pmo remove  <pkg...>       remove
   pmo update                 update everything whose recipe has a new version (or: upgrade)
@@ -1867,7 +1929,7 @@ set -- "${args[@]+"${args[@]}"}"
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  install|i|remove|rm|adopt|track|update|upgrade|up|rebuild|pack|makebin|rollback|snapshot) lock; recover ;;
+  install|i|remove|rm|adopt|track|update|upgrade|up|rebuild|pack|makebin|rollback|snapshot|clean) lock; recover ;;
 esac
 case $cmd in
   install|i) cmd_install "$@" ;;
@@ -1876,6 +1938,7 @@ case $cmd in
   makebin)   cmd_makebin "$@" ;;
   rollback)  cmd_rollback "$@" ;;
   fetch)     cmd_fetch "$@" ;;
+  clean)     cmd_clean ;;
   snapshot)  cmd_snapshot "$@" ;;
   bump)      cmd_bump "$@" ;;
   adopt)     cmd_adopt "$@" ;;

@@ -172,6 +172,12 @@ at that moment, so build the package before publishing.
 The installer needs nothing else: it downloads the sources of the base system by the recipes (`pmo fetch`), only the
 temporary tools of chapters 5-7 have a list of their own in `installer/wget-list-openrc`.
 
+### 4.2.6 Free the disk
+
+`pmo clean` shows what can be deleted and how big it is, and asks about every item: downloaded sources, build
+leftovers, logs, the sources and snapshots of the installer, the source tree of the kernel, saved packages. With `-y` it
+takes only what comes again by itself.
+
 ### 4.2.5 Going back
 
 - before a package is replaced by another version, the old one is packed into `PMO_PKGS` (the two newest are kept).
