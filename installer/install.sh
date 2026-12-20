@@ -707,6 +707,10 @@ else
   export LANG=$LANG_
 fi
 
+# /usr/sbin for everyone: doas looks for commands in the PATH of the user
+export PATH=/usr/bin:/usr/sbin
+if [ -n "\$PS1" ]; then PS1='\\u@\\h:\\w\\\$ '; fi
+
 for i in /etc/profile.d/*.sh; do
   [ -r "\$i" ] && . "\$i"
 done
